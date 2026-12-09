@@ -692,6 +692,27 @@ jobs:
           releaseId: ${{ runner.os != 'Linux' && inputs.release-id || '' }}
           args: ${{ inputs.build-args }} ${{ steps.build-features.outputs.features }} ${{ steps.windows-portability.outputs.args }} ${{ steps.linux-portability.outputs.args }}
 
+      # AIWAH: Tauri notarises the .app but not the .dmg, and only warns when the Apple ID
+      # secrets are missing. Notarise the .dmg too and fail if Gatekeeper would reject either.
+      - name: Notarize DMG and check Gatekeeper (macOS)
+        if: contains(inputs.platform, 'macos') && inputs.sign-binaries
+        shell: bash
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          BUNDLE="target/${{ inputs.target }}/${{ steps.build-profile.outputs.profile }}/bundle"
+          APP=$(find "$BUNDLE/macos" -maxdepth 1 -name '*.app' | head -1)
+          DMG=$(find "$BUNDLE/dmg" -maxdepth 1 -name '*.dmg' | head -1)
+          codesign --verify --deep --strict "$APP"
+          spctl --assess --type execute -vv "$APP"
+          xcrun notarytool submit "$DMG" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
+          xcrun stapler staple "$DMG"
+          xcrun stapler validate "$DMG"
+          spctl --assess --type open --context context:primary-signature -vv "$DMG"
+
       - name: Upload artifacts (macOS)
         if: inputs.upload-artifacts && contains(inputs.platform, 'macos')
         uses: actions/upload-artifact@v4

@@ -31,14 +31,22 @@ pub struct AutoRecSettings {
     pub excluded_apps: String,
     /// Comma-separated words; calendar events whose title contains one are never auto-recorded.
     pub excluded_keywords: String,
-    /// Start the app (hidden, in the tray) when the user signs in. Off unless the user opts in.
+    /// Start the app (hidden, in the tray) when the user signs in, so calls are noticed.
     pub start_at_login: bool,
+    /// AIWAH: start at login was switched on once for installs from before 0.8.3, whose
+    /// onboarding showed it off by mistake. After that the user's choice stands.
+    pub login_start_default_applied: bool,
     /// After a meeting, detect whether it was in English or an Indian language (needs the
     /// Indian languages pack). Off: the meeting language picker decides.
     pub detect_language: bool,
     /// Indian languages this person speaks in meetings (codes like "ml"); detection only
     /// chooses between English and these.
     pub indic_languages: Vec<String>,
+    /// AIWAH: write Indian-language meetings' transcripts in English (translated with the
+    /// summary model after IndicConformer). Off: the transcript stays in the spoken language.
+    pub translate_to_english: bool,
+    /// AIWAH: built-in Qwen was switched to Gemma 4 E2B once (0.9.0).
+    pub gemma4_switch_done: bool,
 }
 
 impl Default for AutoRecSettings {
@@ -54,9 +62,12 @@ impl Default for AutoRecSettings {
             delete_audio_after_sync: false,
             excluded_apps: String::new(),
             excluded_keywords: "personal, private, doctor, medical".to_string(),
-            start_at_login: false,
+            start_at_login: true,
+            login_start_default_applied: false,
             detect_language: true,
             indic_languages: vec!["ml".into(), "ta".into(), "hi".into(), "te".into(), "kn".into()],
+            translate_to_english: true,
+            gemma4_switch_done: false,
         }
     }
 }

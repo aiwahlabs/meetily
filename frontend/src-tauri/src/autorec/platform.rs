@@ -91,6 +91,8 @@ const BROWSER_EXES: &[&str] = &[
     "brave.exe",
     "opera.exe",
     "arc.exe",
+    "vivaldi.exe",
+    "chromium.exe",
 ];
 
 /// Pure classification by lowercase exe file name and/or package family name.
@@ -119,7 +121,14 @@ fn classify_app(exe_name: Option<&str>, package: Option<&str>) -> AppClass {
 /// Classify a browser window title.
 fn classify_title(title: &str) -> Option<CallPlatform> {
     let lower = title.to_lowercase();
-    if title.contains("Meet - ") || lower.contains("meet.google.com") {
+    // AIWAH: Meet tab titles use a hyphen or a dash ("Meet - abc-defg-hij", "Meet – Weekly sync");
+    // the installed Meet app's window is "Google Meet".
+    let meet = ["meet - ", "meet \u{2013} ", "meet \u{2014} "]
+        .iter()
+        .any(|p| lower.starts_with(p) || lower.contains(&format!(" {}", p)))
+        || lower.contains("google meet")
+        || lower.contains("meet.google.com");
+    if meet {
         Some(CallPlatform::GoogleMeet)
     } else if lower.contains("microsoft teams") {
         Some(CallPlatform::Teams)
@@ -138,21 +147,43 @@ fn browser_name(exe: &str) -> String {
         "brave.exe" => "Brave",
         "opera.exe" => "Opera",
         "arc.exe" => "Arc",
+        "vivaldi.exe" => "Vivaldi",
+        "chromium.exe" => "Chromium",
         other => other,
     }
     .to_string()
 }
 
+/// A Google Meet code ("abc-defg-hij") shown in a window title.
+pub fn meet_code(title: &str) -> Option<String> {
+    title
+        .split(|c: char| !(c.is_ascii_alphabetic() || c == '-'))
+        .find(|w| {
+            let parts: Vec<&str> = w.split('-').collect();
+            parts.len() == 3
+                && [parts[0].len(), parts[1].len(), parts[2].len()] == [3, 4, 3]
+                && w.chars().all(|c| c == '-' || c.is_ascii_lowercase())
+        })
+        .map(str::to_string)
+}
+
 /// Pick the most likely call from current mic users. None if no mic users.
 pub fn detect_call(users: &[MicUser]) -> Option<DetectedCall> {
+    detect_calls(users).into_iter().next()
+}
+
+/// AIWAH: every app on the microphone as a possible call, most likely first (call apps, browsers
+/// showing a call, other apps, other browsers). The watcher takes the first one the user has not
+/// answered yet, so a dismissed or stuck app never hides a real call.
+pub fn detect_calls(users: &[MicUser]) -> Vec<DetectedCall> {
     if users.is_empty() {
-        return None;
+        return Vec::new();
     }
 
     // Lazily enumerated (title, exe) list, only if a browser is using the mic.
     let mut windows: Option<Vec<(String, String)>> = None;
-    // (rank, call); lower rank wins, first wins on ties.
-    let mut best: Option<(u8, DetectedCall)> = None;
+    // (rank, call); lower rank first, original order on ties.
+    let mut found: Vec<(u8, DetectedCall)> = Vec::new();
 
     for u in users {
         let pkg = if u.packaged { Some(u.app_id.as_str()) } else { None };
@@ -195,6 +226,27 @@ pub fn detect_call(users: &[MicUser]) -> Option<DetectedCall> {
                     ),
                 }
             }
+            // macOS only says "some app has the mic": look for an open Meet tab instead.
+            AppClass::Unknown if u.app_id == "unknown" && cfg!(target_os = "macos") => match mac_meet_tab() {
+                Some(title) => (
+                    1,
+                    DetectedCall {
+                        platform: CallPlatform::GoogleMeet,
+                        app_name: CallPlatform::GoogleMeet.label().to_string(),
+                        app_id: u.app_id.clone(),
+                        window_title: Some(title),
+                    },
+                ),
+                None => (
+                    2,
+                    DetectedCall {
+                        platform: CallPlatform::Other,
+                        app_name: "Unknown app".to_string(),
+                        app_id: u.app_id.clone(),
+                        window_title: None,
+                    },
+                ),
+            },
             AppClass::Unknown => (
                 2,
                 DetectedCall {
@@ -209,11 +261,10 @@ pub fn detect_call(users: &[MicUser]) -> Option<DetectedCall> {
                 },
             ),
         };
-        if best.as_ref().map_or(true, |(r, _)| rank < *r) {
-            best = Some((rank, call));
-        }
+        found.push((rank, call));
     }
-    best.map(|(_, c)| c)
+    found.sort_by_key(|(r, _)| *r);
+    found.into_iter().map(|(_, c)| c).collect()
 }
 
 /// Classify a meeting URL from a calendar event.
@@ -228,6 +279,100 @@ pub fn platform_from_url(url: &str) -> Option<CallPlatform> {
     } else {
         None
     }
+}
+
+/// AIWAH (macOS): title of an open Google Meet call tab in a running browser, with its Meet code.
+/// Asked through AppleScript (the user approves Automation once per browser), at most every 10 s.
+#[cfg(target_os = "macos")]
+fn mac_meet_tab() -> Option<String> {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static CACHE: Mutex<Option<(Instant, Option<String>)>> = Mutex::new(None);
+    if let Ok(g) = CACHE.lock() {
+        if let Some((at, hit)) = g.as_ref() {
+            if at.elapsed() < Duration::from_secs(10) {
+                return hit.clone();
+            }
+        }
+    }
+    let hit = mac_find_meet_tab();
+    if let Ok(mut g) = CACHE.lock() {
+        *g = Some((Instant::now(), hit.clone()));
+    }
+    hit
+}
+
+#[cfg(target_os = "macos")]
+fn mac_find_meet_tab() -> Option<String> {
+    use std::process::Command;
+    // (app name, tab title property). Only running browsers are asked, so none is launched.
+    const BROWSERS: &[(&str, &str)] = &[
+        ("Google Chrome", "title"),
+        ("Microsoft Edge", "title"),
+        ("Brave Browser", "title"),
+        ("Arc", "title"),
+        ("Vivaldi", "title"),
+        ("Chromium", "title"),
+        ("Safari", "name"),
+    ];
+    for (app, title_prop) in BROWSERS {
+        let running = Command::new("pgrep").args(["-xq", app]).status().map(|s| s.success()).unwrap_or(false);
+        if !running {
+            continue;
+        }
+        let script = [
+            "set out to \"\"".to_string(),
+            format!("tell application \"{app}\""),
+            "repeat with w in windows".to_string(),
+            "repeat with t in tabs of w".to_string(),
+            "set u to URL of t".to_string(),
+            format!("if u contains \"meet.google.com/\" then set out to out & u & tab & ({title_prop} of t) & linefeed"),
+            "end repeat".to_string(),
+            "end repeat".to_string(),
+            "end tell".to_string(),
+            "return out".to_string(),
+        ]
+        .join("\n");
+        let Some(stdout) = run_with_timeout(Command::new("osascript").args(["-e", &script]), 5) else { continue };
+        for line in stdout.lines() {
+            let (url, title) = line.split_once('\t').unwrap_or((line, ""));
+            if let Some(code) = meet_code(url) {
+                return Some(if meet_code(title).is_some() { title.to_string() } else { format!("Meet - {} ({})", code, title) });
+            }
+        }
+    }
+    None
+}
+
+/// Stdout of a successful run, or None on failure or after `secs` (e.g. a permission prompt left open).
+#[cfg(target_os = "macos")]
+fn run_with_timeout(cmd: &mut std::process::Command, secs: u64) -> Option<String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let end = Instant::now() + Duration::from_secs(secs);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => {
+                let mut out = String::new();
+                child.stdout.take()?.read_to_string(&mut out).ok()?;
+                return Some(out);
+            }
+            Ok(Some(_)) => return None,
+            Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn mac_meet_tab() -> Option<String> {
+    None
 }
 
 /// Top-level visible windows as (title, lowercase exe name). Empty off Windows.
@@ -341,6 +486,28 @@ mod tests {
         assert_eq!(classify_title("Zoom Meeting"), Some(CallPlatform::Zoom));
         assert_eq!(classify_title("Chat | Microsoft Teams"), Some(CallPlatform::Teams));
         assert_eq!(classify_title("Inbox - Gmail"), None);
+        assert_eq!(classify_title("Meet \u{2013} Weekly sync - Google Chrome"), Some(CallPlatform::GoogleMeet));
+        assert_eq!(classify_title("Google Meet"), Some(CallPlatform::GoogleMeet));
+        assert_eq!(classify_title("Meeting notes - Google Docs"), None);
+    }
+
+    #[test]
+    fn meet_codes() {
+        assert_eq!(meet_code("Meet - abc-defg-hij - Google Chrome").as_deref(), Some("abc-defg-hij"));
+        assert_eq!(meet_code("Meet \u{2013} Weekly sync - Google Chrome"), None);
+        assert_eq!(meet_code("Inbox - Gmail"), None);
+    }
+
+    #[test]
+    fn detect_lists_every_app_in_order() {
+        let users = vec![
+            MicUser { app_id: "x".into(), display_name: "notepad.exe".into(), exe_name: Some("notepad.exe".into()), packaged: false },
+            MicUser { app_id: "C:\\z\\zoom.exe".into(), display_name: "zoom.exe".into(), exe_name: Some("zoom.exe".into()), packaged: false },
+        ];
+        let calls = detect_calls(&users);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].platform, CallPlatform::Zoom);
+        assert_eq!(calls[1].app_id, "x");
     }
 
     #[test]

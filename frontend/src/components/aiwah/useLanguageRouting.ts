@@ -8,7 +8,7 @@ import { useEffect, useRef, useState } from 'react'
 import { listen } from '@tauri-apps/api/event'
 import { ROUTING_EVENT, transcriptInfo, type RoutingState } from '@/lib/aiwah/api'
 
-const BUSY = new Set(['pending', 'detecting', 'transcribing'])
+const BUSY = new Set(['pending', 'detecting', 'transcribing', 'translating'])
 
 export function useLanguageRouting(meetingId: string | undefined, onFinished?: (s: RoutingState) => void) {
   const [state, setState] = useState<RoutingState | null>(null)

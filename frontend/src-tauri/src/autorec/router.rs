@@ -230,6 +230,7 @@ pub fn decide(pref: Option<&str>, detected: Option<Decision>) -> Decision {
 /// Run spoken-language identification on the saved recording.
 async fn detect_language<R: Runtime>(app: &AppHandle<R>, audio: &Path, allowed: Vec<String>) -> Option<Decision> {
     let lid_model = crate::indic_engine::lid::model_path(app)?;
+    let indic_dir = indic_models_dir(app);
     let audio = audio.to_path_buf();
     let result = tokio::task::spawn_blocking(move || -> Result<Decision, String> {
         let decoded = crate::audio::decoder::decode_audio_file(&audio).map_err(|e| e.to_string())?;
@@ -238,7 +239,21 @@ async fn detect_language<R: Runtime>(app: &AppHandle<R>, audio: &Path, allowed: 
         let route = crate::indic_engine::lid::route_audio(&samples, &lid_model, &allowed_refs)?;
         Ok(match route {
             crate::indic_engine::lid::Route::English => Decision::English { detected: true },
-            crate::indic_engine::lid::Route::Indic(code) => Decision::Indic { code, detected: true },
+            crate::indic_engine::lid::Route::Indic(code) => {
+                // AIWAH: Whisper base only decides "Indian language"; IndicConformer picks which.
+                let picked = match (&indic_dir, allowed_refs.len() > 1) {
+                    (Some(dir), true) => crate::indic_engine::IndicEngine::load(dir)
+                        .and_then(|e| crate::indic_engine::lid::pick_indic(&e, &samples, &allowed_refs))
+                        .map_err(|e| log::warn!("IndicConformer language check failed: {}", e))
+                        .ok()
+                        .flatten(),
+                    _ => None,
+                };
+                if let Some((better, score)) = &picked {
+                    log::info!("Meeting language: Whisper heard {}, IndicConformer chose {} ({:.3})", code, better, score);
+                }
+                Decision::Indic { code: picked.map(|(c, _)| c).unwrap_or(code), detected: true }
+            }
         })
     })
     .await
@@ -315,6 +330,7 @@ pub async fn run<R: Runtime>(app: &AppHandle<R>, pool: &SqlitePool, meeting_id: 
                 engine: Some(ENGINE_INDIC.into()),
                 message: Some(format!("Transcribing in {}…", name)),
             });
+            let folder_for_original = folder.clone();
             let result = crate::audio::retranscription::start_retranscription(
                 app.clone(),
                 meeting_id.to_string(),
@@ -327,12 +343,28 @@ pub async fn run<R: Runtime>(app: &AppHandle<R>, pool: &SqlitePool, meeting_id: 
             match result {
                 Ok(_) => {
                     save_language(pool, meeting_id, &code, ENGINE_INDIC, detected).await;
+                    let mut message = None;
+                    if settings.translate_to_english {
+                        set_state(app, RoutingState {
+                            meeting_id: meeting_id.into(),
+                            state: "translating".into(),
+                            language: Some(code.clone()),
+                            engine: Some(ENGINE_INDIC.into()),
+                            message: Some(format!("Translating the {} transcript into English…", name)),
+                        });
+                        if let Err(e) =
+                            super::translate::translate_meeting(app, pool, meeting_id, &code, name, Some(folder_for_original.as_str())).await
+                        {
+                            log::warn!("Translating the transcript into English failed, keeping {}: {}", name, e);
+                            message = Some(format!("The transcript is in {}; translating it into English failed: {}", name, e));
+                        }
+                    }
                     set_state(app, RoutingState {
                         meeting_id: meeting_id.into(),
-                        state: "done".into(),
+                        state: if message.is_some() { "failed".into() } else { "done".into() },
                         language: Some(code),
                         engine: Some(ENGINE_INDIC.into()),
-                        message: None,
+                        message,
                     });
                 }
                 Err(e) => {

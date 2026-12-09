@@ -171,7 +171,55 @@ impl IndicEngine {
         Ok(parts.join(" "))
     }
 
+    /// AIWAH: how well each language's output head explains the audio (higher is better):
+    /// the mean best log-probability over frames where that language emits a token.
+    /// Whisper base confuses close languages (Tamil heard as Malayalam); IndicConformer's
+    /// own heads separate them far better. Scores the first 30 s of each given window.
+    pub fn language_scores(&self, windows: &[&[f32]], langs: &[&str]) -> Result<Vec<(String, f32)>> {
+        let spans: Vec<(&str, usize, usize)> = langs
+            .iter()
+            .filter_map(|l| self.spans.get(*l).map(|&(s, n)| (*l, s, n)))
+            .collect();
+        let mut sums = vec![(0f64, 0usize); spans.len()];
+        for w in windows {
+            let w = &w[..w.len().min(MAX_CHUNK)];
+            if w.len() < MIN_SAMPLES {
+                continue;
+            }
+            let (flat, frames, dim) = self.logits(w)?;
+            for t in 0..frames {
+                let row = &flat[t * dim..(t + 1) * dim];
+                for (k, &(_, start, len)) in spans.iter().enumerate() {
+                    let (best, best_v, lse) = masked_best(row, start, len, self.blank);
+                    if best != self.blank {
+                        sums[k].0 += (best_v - lse) as f64;
+                        sums[k].1 += 1;
+                    }
+                }
+            }
+        }
+        let mut out: Vec<(String, f32)> = spans
+            .iter()
+            .zip(sums)
+            .map(|(&(l, _, _), (s, n))| (l.to_string(), if n == 0 { f32::MIN } else { (s / n as f64) as f32 }))
+            .collect();
+        out.sort_by(|a, b| b.1.total_cmp(&a.1));
+        Ok(out)
+    }
+
     fn transcribe_chunk(&self, pcm: &[f32], span_start: usize, span_len: usize) -> Result<String> {
+        let (flat, frames, vocab_dim) = self.logits(pcm)?;
+        let ids = greedy_ctc(
+            (0..frames).map(|t| &flat[t * vocab_dim..(t + 1) * vocab_dim]),
+            span_start,
+            span_len,
+            self.blank,
+        );
+        Ok(self.detokenize(&ids))
+    }
+
+    /// CTC logits for one chunk: (flat [frames * vocab], frames, vocab).
+    fn logits(&self, pcm: &[f32]) -> Result<(Vec<f32>, usize, usize)> {
         let n = pcm.len();
         let wave = Array2::from_shape_vec((1, n), pcm.to_vec())?.into_dyn();
         let wave_len = Array1::from_vec(vec![n as i64]).into_dyn();
@@ -238,16 +286,9 @@ impl IndicEngine {
         let frames = (encoded_len.max(0) as usize).min(shape[1]);
         let flat = logits
             .as_slice()
-            .ok_or_else(|| anyhow!("CTC output is not contiguous"))?;
-        let vocab_dim = shape[2];
-
-        let ids = greedy_ctc(
-            (0..frames).map(|t| &flat[t * vocab_dim..(t + 1) * vocab_dim]),
-            span_start,
-            span_len,
-            self.blank,
-        );
-        Ok(self.detokenize(&ids))
+            .ok_or_else(|| anyhow!("CTC output is not contiguous"))?
+            .to_vec();
+        Ok((flat, frames, shape[2]))
     }
 
     fn detokenize(&self, ids: &[usize]) -> String {
@@ -289,6 +330,21 @@ fn greedy_ctc<'a>(
         prev = Some(best);
     }
     out
+}
+
+/// Best id in `[start, start+len)` + `blank`, its logit, and the log-sum-exp over that set.
+fn masked_best(row: &[f32], start: usize, len: usize, blank: usize) -> (usize, f32, f32) {
+    let mut best = blank;
+    let mut best_v = row[blank];
+    for (k, &v) in row[start..start + len].iter().enumerate() {
+        if v > best_v {
+            best_v = v;
+            best = start + k;
+        }
+    }
+    let sum: f32 = row[start..start + len].iter().map(|v| (v - best_v).exp()).sum::<f32>()
+        + (row[blank] - best_v).exp();
+    (best, best_v, best_v + sum.ln())
 }
 
 /// Split into windows of at most 30 s, preferring to cut at the quietest 50 ms

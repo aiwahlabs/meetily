@@ -10,6 +10,7 @@
 //! Cost: two f32 sums per window and one short mutex lock; no logging, no audio is copied.
 
 use sqlx::SqlitePool;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 /// One mixing window: start time in recording seconds, length in seconds, RMS of each side.
@@ -25,12 +26,38 @@ pub struct Window {
 const MAX_WINDOWS: usize = 24_000;
 
 static TIMELINE: Mutex<Vec<Window>> = Mutex::new(Vec::new());
+/// AIWAH: wall-clock ms of the last window with someone talking (auto-stop on silence).
+static LAST_ACTIVITY_MS: AtomicU64 = AtomicU64::new(0);
+/// Mic level that counts as talking (above room noise); system audio uses `SILENCE_RMS`.
+const MIC_ACTIVITY_RMS: f32 = 0.012;
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 /// Called when a new recording pipeline starts.
 pub fn reset() {
     if let Ok(mut t) = TIMELINE.lock() {
         t.clear();
     }
+    LAST_ACTIVITY_MS.store(now_ms(), Ordering::Relaxed);
+}
+
+/// Seconds since anyone was heard on either side (0 before the first window).
+pub fn silent_for_secs() -> u64 {
+    let last = LAST_ACTIVITY_MS.load(Ordering::Relaxed);
+    if last == 0 {
+        return 0;
+    }
+    now_ms().saturating_sub(last) / 1000
+}
+
+/// Restart the silence clock (after a pause, nothing was captured on purpose).
+pub fn mark_active() {
+    LAST_ACTIVITY_MS.store(now_ms(), Ordering::Relaxed);
 }
 
 fn rms(samples: &[f32]) -> f32 {
@@ -44,6 +71,9 @@ fn rms(samples: &[f32]) -> f32 {
 pub fn record(timestamp_secs: f64, sample_rate: u32, mic: &[f32], sys: &[f32]) {
     let len = mic.len().max(sys.len()) as f32 / sample_rate.max(1) as f32;
     let w = Window { t: timestamp_secs as f32, len, mic: rms(mic), sys: rms(sys) };
+    if w.mic >= MIC_ACTIVITY_RMS || w.sys >= SILENCE_RMS {
+        LAST_ACTIVITY_MS.store(now_ms(), Ordering::Relaxed);
+    }
     if let Ok(mut t) = TIMELINE.lock() {
         if t.len() >= MAX_WINDOWS {
             t.drain(0..MAX_WINDOWS / 10);

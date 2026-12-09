@@ -189,51 +189,74 @@ mod mac {
             io_data_size: *mut u32,
             out_data: *mut c_void,
         ) -> i32;
+        fn AudioObjectGetPropertyDataSize(
+            in_object_id: u32,
+            in_address: *const AudioObjectPropertyAddress,
+            in_qualifier_data_size: u32,
+            in_qualifier_data: *const c_void,
+            out_data_size: *mut u32,
+        ) -> i32;
     }
 
     const SYSTEM_OBJECT: u32 = 1; // kAudioObjectSystemObject
+    const HARDWARE_DEVICES: u32 = 0x6465_7623; // 'dev#'
     const DEFAULT_INPUT_DEVICE: u32 = 0x6449_6E20; // 'dIn '
     const DEVICE_IS_RUNNING_SOMEWHERE: u32 = 0x676F_6E65; // 'gone'
+    const DEVICE_STREAMS: u32 = 0x7374_6D23; // 'stm#'
     const SCOPE_GLOBAL: u32 = 0x676C_6F62; // 'glob'
+    const SCOPE_INPUT: u32 = 0x696E_7074; // 'inpt'
+    const SCOPE_OUTPUT: u32 = 0x6F75_7470; // 'outp'
 
-    pub fn mic_in_use_anywhere() -> bool {
-        unsafe {
-            let addr = AudioObjectPropertyAddress {
-                selector: DEFAULT_INPUT_DEVICE,
-                scope: SCOPE_GLOBAL,
-                element: 0,
-            };
-            let mut device: u32 = 0;
-            let mut size: u32 = std::mem::size_of::<u32>() as u32;
-            let status = AudioObjectGetPropertyData(
-                SYSTEM_OBJECT,
-                &addr,
-                0,
-                std::ptr::null(),
-                &mut size,
-                &mut device as *mut u32 as *mut c_void,
-            );
-            if status != 0 || device == 0 {
-                return false;
-            }
+    fn addr(selector: u32, scope: u32) -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress { selector, scope, element: 0 }
+    }
 
-            let addr = AudioObjectPropertyAddress {
-                selector: DEVICE_IS_RUNNING_SOMEWHERE,
-                scope: SCOPE_GLOBAL,
-                element: 0,
-            };
-            let mut running: u32 = 0;
-            let mut size: u32 = std::mem::size_of::<u32>() as u32;
-            let status = AudioObjectGetPropertyData(
-                device,
-                &addr,
-                0,
-                std::ptr::null(),
-                &mut size,
-                &mut running as *mut u32 as *mut c_void,
-            );
-            status == 0 && running != 0
+    fn read_u32(object: u32, selector: u32, scope: u32) -> Option<u32> {
+        let a = addr(selector, scope);
+        let mut value: u32 = 0;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        let status = unsafe {
+            AudioObjectGetPropertyData(object, &a, 0, std::ptr::null(), &mut size, &mut value as *mut u32 as *mut c_void)
+        };
+        (status == 0).then_some(value)
+    }
+
+    fn has_streams(device: u32, scope: u32) -> bool {
+        let a = addr(DEVICE_STREAMS, scope);
+        let mut size: u32 = 0;
+        let status = unsafe { AudioObjectGetPropertyDataSize(device, &a, 0, std::ptr::null(), &mut size) };
+        status == 0 && size > 0
+    }
+
+    fn all_devices() -> Vec<u32> {
+        let a = addr(HARDWARE_DEVICES, SCOPE_GLOBAL);
+        let mut size: u32 = 0;
+        if unsafe { AudioObjectGetPropertyDataSize(SYSTEM_OBJECT, &a, 0, std::ptr::null(), &mut size) } != 0 {
+            return vec![];
         }
+        let mut ids = vec![0u32; size as usize / std::mem::size_of::<u32>()];
+        let status = unsafe {
+            AudioObjectGetPropertyData(SYSTEM_OBJECT, &a, 0, std::ptr::null(), &mut size, ids.as_mut_ptr() as *mut c_void)
+        };
+        if status != 0 {
+            return vec![];
+        }
+        ids.truncate(size as usize / std::mem::size_of::<u32>());
+        ids
+    }
+
+    /// The default input, or any input-only microphone, is being captured by some process.
+    /// Devices with speakers too are only counted when they are the default input, because
+    /// "running" also covers playback (music on a headset is not a call).
+    pub fn mic_in_use_anywhere() -> bool {
+        let default_input = read_u32(SYSTEM_OBJECT, DEFAULT_INPUT_DEVICE, SCOPE_GLOBAL).filter(|d| *d != 0);
+        let running = |d: u32| read_u32(d, DEVICE_IS_RUNNING_SOMEWHERE, SCOPE_GLOBAL).unwrap_or(0) != 0;
+        if default_input.map(running).unwrap_or(false) {
+            return true;
+        }
+        all_devices().into_iter().any(|d| {
+            Some(d) != default_input && has_streams(d, SCOPE_INPUT) && !has_streams(d, SCOPE_OUTPUT) && running(d)
+        })
     }
 }
 

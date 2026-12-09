@@ -152,6 +152,19 @@ export function IndianLanguagesSection({ api }: { api: AutoRecApi }) {
             />
           </SettingsRow>
 
+          <SettingsRow
+            label="Transcribe into English"
+            htmlFor="translate-to-english"
+            description="Write the transcript of a Malayalam, Tamil or other Indian-language meeting in English, using your summary model. The original is kept next to the recording."
+            keywords={["translate", "english", "malayalam", "language"]}
+          >
+            <Switch
+              id="translate-to-english"
+              checked={s.translateToEnglish}
+              onCheckedChange={(v) => patch({ translateToEnglish: v })}
+            />
+          </SettingsRow>
+
           <div className="px-4 pb-4">
             <p className="mb-2 text-sm font-medium text-foreground">Languages you speak in meetings</p>
             <p className="mb-3 text-meta text-muted-foreground">

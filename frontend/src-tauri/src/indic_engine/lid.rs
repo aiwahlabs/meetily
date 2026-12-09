@@ -142,6 +142,21 @@ pub fn detect(samples_16k_mono: &[f32], model_path: &Path) -> Result<Vec<(String
     LangDetector::new(model_path)?.detect(samples_16k_mono)
 }
 
+/// AIWAH: choose among the allowed Indian languages with IndicConformer's own output heads,
+/// over the same windows Whisper uses. Whisper base still decides English vs Indic; it mixed
+/// up close languages (7 of 20 Tamil test clips heard as Malayalam), this picked 40 of 40.
+pub fn pick_indic(
+    engine: &super::IndicEngine,
+    samples_16k_mono: &[f32],
+    allowed_indic: &[&str],
+) -> Result<Option<(String, f32)>> {
+    let windows: Vec<&[f32]> = window_ranges(samples_16k_mono.len())
+        .into_iter()
+        .map(|(a, b)| &samples_16k_mono[a..b])
+        .collect();
+    Ok(engine.language_scores(&windows, allowed_indic)?.into_iter().next())
+}
+
 /// Window boundaries: whole audio if <= 30 s, else 30 s at the start, middle and end.
 fn window_ranges(n: usize) -> Vec<(usize, usize)> {
     if n <= WINDOW {

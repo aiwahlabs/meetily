@@ -52,6 +52,20 @@ impl SamplingParams {
         }
     }
 
+    /// AIWAH: deterministic decoding (temperature 0 triggers greedy in llama-helper).
+    pub fn greedy(stop_tokens: Vec<String>) -> Self {
+        Self {
+            temperature: 0.0,
+            top_k: 1,
+            top_p: 1.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            repeat_penalty: 1.0,
+            penalty_last_n: 0,
+            stop_tokens,
+        }
+    }
+
     /// Summary-tuned Qwen 3.5 preset: non-greedy with mild repetition controls.
     pub fn qwen35_summary(stop_tokens: Vec<String>) -> Self {
         Self {
@@ -62,6 +76,20 @@ impl SamplingParams {
             frequency_penalty: 0.0,
             repeat_penalty: 1.05,
             penalty_last_n: 256,
+            stop_tokens,
+        }
+    }
+
+    /// AIWAH: Google's recommended Gemma 4 sampling.
+    pub fn gemma4_instruct(stop_tokens: Vec<String>) -> Self {
+        Self {
+            temperature: 1.0,
+            top_k: 64,
+            top_p: 0.95,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            repeat_penalty: 1.0,
+            penalty_last_n: 0,
             stop_tokens,
         }
     }
@@ -159,10 +187,27 @@ pub struct ModelDef {
     pub description: String,
 }
 
+/// AIWAH: the default built-in model.
+pub const GEMMA4_E2B: &str = "gemma4:e2b";
+
 /// Get all available built-in AI models
 /// Add new models here - the system will automatically detect and manage them
 pub fn get_available_models() -> Vec<ModelDef> {
     vec![
+        // AIWAH: Gemma 4 E2B is the default for summaries and Indian-language translation
+        // (best Malayalam/Tamil to English in our tests, ~7x faster than Qwen 3.5 4B on CPU).
+        ModelDef {
+            name: GEMMA4_E2B.to_string(),
+            display_name: "Gemma 4 E2B (Recommended)".to_string(),
+            gguf_file: "gemma-4-E2B-it-Q4_K_M.gguf".to_string(),
+            template: "gemma4".to_string(),
+            download_url: "https://huggingface.co/unsloth/gemma-4-E2B-it-GGUF/resolve/main/gemma-4-E2B-it-Q4_K_M.gguf".to_string(),
+            size_mb: 2963,
+            context_size: 32768,
+            layer_count: 35,
+            sampling: SamplingParams::gemma4_instruct(vec!["<turn|>".to_string()]),
+            description: "Google Gemma 4 E2B. Default for summaries and English translation of Indian-language meetings.".to_string(),
+        },
         // Qwen 3.5 2B - Balanced tier
         ModelDef {
             name: "qwen3.5:2b".to_string(),
@@ -260,6 +305,15 @@ pub const GEMMA3_TEMPLATE: &str = "\
 <start_of_turn>model
 ";
 
+/// AIWAH: Gemma 4 chat format (from its official template, thinking off).
+pub const GEMMA4_TEMPLATE: &str = "\
+<|turn>system
+{system_prompt}<turn|>
+<|turn>user
+{user_prompt}<turn|>
+<|turn>model
+";
+
 /// Qwen 3.5 non-thinking chat template format.
 /// This starts the assistant turn with an empty think block so generation begins
 /// in direct-response mode for summaries.
@@ -281,6 +335,8 @@ fn escape_user_prompt_control_markers(user_prompt: &str) -> String {
         .replace("<|im_end|>", "< |im_end| >")
         .replace("<start_of_turn>", "< start_of_turn >")
         .replace("<end_of_turn>", "< end_of_turn >")
+        .replace("<|turn>", "< |turn >")
+        .replace("<turn|>", "< turn| >")
         .replace("<think>", "< think >")
         .replace("</think>", "< /think >")
 }
@@ -300,6 +356,7 @@ pub fn format_prompt(
     user_prompt: &str,
 ) -> Result<String> {
     let template = match template_name {
+        "gemma4" => GEMMA4_TEMPLATE,
         "gemma3" => GEMMA3_TEMPLATE,
         "qwen3.5_nonthinking" => QWEN35_NONTHINKING_TEMPLATE,
         _ => return Err(anyhow!("Unknown template: {}", template_name)),
@@ -480,6 +537,19 @@ mod tests {
         assert_eq!(sanitized.presence_penalty, 0.3);
         assert_eq!(sanitized.repeat_penalty, 1.05);
         assert_eq!(sanitized.penalty_last_n, 256);
+    }
+
+    #[test]
+    fn gemma4_is_the_default_and_formats_prompts() {
+        let m = get_default_model();
+        assert_eq!(m.name, GEMMA4_E2B);
+        assert_eq!(m.template, "gemma4");
+        assert_eq!(m.sampling.stop_tokens, vec!["<turn|>".to_string()]);
+        let formatted = format_prompt("gemma4", "rules", "text with <turn|> and <|turn>").unwrap();
+        assert_eq!(
+            formatted,
+            "<|turn>system\nrules<turn|>\n<|turn>user\ntext with < turn| > and < |turn ><turn|>\n<|turn>model\n"
+        );
     }
 
     #[test]

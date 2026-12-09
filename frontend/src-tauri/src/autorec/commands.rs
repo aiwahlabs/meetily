@@ -17,6 +17,12 @@ pub async fn autorec_get_floating_state() -> Result<FloatingState, String> {
 }
 
 /// `action`: "record" | "dismiss" | "stop" | "open"
+/// AIWAH: state for the recording indicator windows.
+#[tauri::command]
+pub async fn autorec_pill_state() -> Result<super::pill::PillState, String> {
+    Ok(super::pill::state())
+}
+
 #[tauri::command]
 pub async fn autorec_floating_action<R: Runtime>(app: AppHandle<R>, action: String) -> Result<(), String> {
     watcher::floating_action(&app, &action).await
@@ -38,8 +44,12 @@ pub async fn autorec_get_settings(state: tauri::State<'_, AppState>) -> Result<A
 pub async fn autorec_save_settings<R: Runtime>(
     app: AppHandle<R>,
     state: tauri::State<'_, AppState>,
-    settings: AutoRecSettings,
+    mut settings: AutoRecSettings,
 ) -> Result<AutoRecSettings, String> {
+    // One-time switches are set by the app, never undone from the settings page.
+    let stored = settings::load(state.db_manager.pool()).await;
+    settings.login_start_default_applied |= stored.login_start_default_applied;
+    settings.gemma4_switch_done |= stored.gemma4_switch_done;
     {
         use tauri_plugin_autostart::ManagerExt;
         let launcher = app.autolaunch();

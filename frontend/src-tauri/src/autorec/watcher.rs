@@ -28,7 +28,9 @@ use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, Runtime
 use super::calendar::{self, CalendarEvent};
 use super::meta::{self, RecordingContext};
 use super::mic;
+use super::pill::{self, PillState};
 use super::platform::{self, CallPlatform, DetectedCall};
+use super::speakers;
 use super::settings::{self, AutoRecSettings};
 use crate::state::AppState;
 
@@ -38,9 +40,16 @@ pub const STATE_EVENT: &str = "aiwah-floating-state";
 const POLL: Duration = Duration::from_secs(2);
 const CALENDAR_REFRESH: Duration = Duration::from_secs(300);
 const AUTO_STOP_GRACE: Duration = Duration::from_secs(20);
+/// Auto-stop after this much silence on both sides: a calendar meeting past its end time…
+const SILENT_AFTER_EVENT_END_SECS: u64 = 120;
+/// …a recording of a detected call (the call app's state is unknown, e.g. on macOS)…
+const SILENT_CALL_SECS: u64 = 300;
+/// …or a recording started by hand with no call detected (in-person meetings pause longer).
+const SILENT_MANUAL_SECS: u64 = 900;
 const START_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long a call prompt stays up before it hides itself.
-const PROMPT_TTL_SECS: i64 = 60;
+/// How long a call prompt stays up before it hides itself (long enough to sit through a
+/// Meet lobby without missing it).
+const PROMPT_TTL_SECS: i64 = 180;
 /// How long the "Saved" card stays up.
 const SAVED_TTL_SECS: i64 = 10;
 /// Calendar prompt: from this long before the start…
@@ -91,7 +100,7 @@ struct Prompt {
 
 static STATE: Mutex<Option<FloatingState>> = Mutex::new(None);
 static PROMPT: Mutex<Option<Prompt>> = Mutex::new(None);
-/// Apps the user said "Not now" to; cleared when the app releases the mic.
+/// Calls the user said "Not now" to (see `call_key`); cleared when the app releases the mic.
 static DISMISSED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 /// Calendar events that already had their prompt.
 static PROMPTED_EVENTS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
@@ -100,6 +109,31 @@ static SHOW_PILL: AtomicBool = AtomicBool::new(true);
 static CONSENT_REMINDER: AtomicBool = AtomicBool::new(true);
 static WINDOW_SHOWN: AtomicBool = AtomicBool::new(false);
 static CALENDAR_DIRTY: AtomicBool = AtomicBool::new(false);
+/// Browser (app id) -> last Google Meet window title seen while it held the microphone, so a Meet
+/// stays recognised after the user switches to another tab.
+static MEET_SEEN: Mutex<Option<std::collections::HashMap<String, String>>> = Mutex::new(None);
+
+/// AIWAH: remember Meet tabs per browser and re-apply them while the browser keeps the mic.
+fn remember_meet_tabs(candidates: &mut [DetectedCall], active: &HashSet<String>) {
+    let Ok(mut g) = MEET_SEEN.lock() else { return };
+    let seen = g.get_or_insert_with(Default::default);
+    seen.retain(|app, _| active.contains(app));
+    for c in candidates.iter_mut() {
+        match (c.platform, c.window_title.clone()) {
+            (CallPlatform::GoogleMeet, Some(title)) => {
+                seen.insert(c.app_id.clone(), title);
+            }
+            (CallPlatform::Other, None) if is_browser_or_unknown(c) => {
+                if let Some(title) = seen.get(&c.app_id) {
+                    c.platform = CallPlatform::GoogleMeet;
+                    c.app_name = CallPlatform::GoogleMeet.label().to_string();
+                    c.window_title = Some(title.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+}
 
 fn set_contains(m: &Mutex<Option<HashSet<String>>>, id: &str) -> bool {
     m.lock().ok().and_then(|g| g.as_ref().map(|s| s.contains(id))).unwrap_or(false)
@@ -111,10 +145,47 @@ fn set_insert(m: &Mutex<Option<HashSet<String>>>, id: &str) {
     }
 }
 
+fn key_app(key: &str) -> &str {
+    key.split('|').next().unwrap_or(key)
+}
+
+/// AIWAH: identity of a call for "don't ask again": the app, plus the Meet code when the browser
+/// window shows one. A browser keeps the microphone across back-to-back meetings, so dismissing
+/// one Meet must not silence the next one.
+fn call_key(call: &DetectedCall) -> String {
+    match call.window_title.as_deref().and_then(platform::meet_code) {
+        Some(code) => format!("{}|{}", call.app_id, code),
+        None => call.app_id.clone(),
+    }
+}
+
+/// A call with a Meet code is answered when that meeting (or the whole app) was. A call without
+/// one (the Meet tab is not in front) is answered when anything in that app was.
+fn is_dismissed(call: &DetectedCall) -> bool {
+    let key = call_key(call);
+    DISMISSED
+        .lock()
+        .ok()
+        .and_then(|g| {
+            g.as_ref().map(|s| {
+                if key != call.app_id {
+                    s.contains(&key) || s.contains(&call.app_id)
+                } else {
+                    s.iter().any(|k| key_app(k) == call.app_id)
+                }
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn dismiss(call: &DetectedCall) {
+    set_insert(&DISMISSED, &call_key(call));
+}
+
 fn retain_dismissed(active: &HashSet<String>) {
     if let Ok(mut g) = DISMISSED.lock() {
         if let Some(s) = g.as_mut() {
-            s.retain(|id| active.contains(id));
+            s.retain(|k| active.contains(key_app(k)));
         }
     }
 }
@@ -163,8 +234,8 @@ fn set_state<R: Runtime>(app: &AppHandle<R>, state: FloatingState) {
 fn apply_visibility<R: Runtime>(app: &AppHandle<R>, state: &FloatingState) {
     let want = match state.mode.as_str() {
         "prompt" => true,
-        // The pill is for when you are in the call app, not looking at Aiwah Minutes.
-        "starting" | "recording" => SHOW_PILL.load(Ordering::SeqCst) && !main_window_focused(app),
+        "starting" => SHOW_PILL.load(Ordering::SeqCst) && !main_window_focused(app),
+        // While recording, the per-screen indicators (`pill`) are shown instead.
         "saved" => !main_window_focused(app),
         _ => false,
     };
@@ -288,8 +359,15 @@ fn place<R: Runtime>(w: &tauri::WebviewWindow<R>, monitor: Option<&tauri::Monito
 /// collection behaviour. A non-activating `NSPanel` does, so the (tao) window is switched to
 /// an `NSPanel` subclass once, the same way the tauri-nspanel plugin does it. The panel never
 /// becomes key or main, so the call app keeps focus. Safe to call repeatedly. No-op elsewhere.
-#[cfg(target_os = "macos")]
 fn pin_to_all_spaces<R: Runtime>(app: &AppHandle<R>) {
+    if let Some(w) = app.get_webview_window(FLOATING_LABEL) {
+        pin_window(&w);
+    }
+}
+
+/// See `pin_to_all_spaces`; used for the call pop-up and the recording indicators.
+#[cfg(target_os = "macos")]
+pub(super) fn pin_window<R: Runtime>(w: &tauri::WebviewWindow<R>) {
     use objc::declare::ClassDecl;
     use objc::runtime::{object_getClass, Class, Object, Sel, BOOL, NO, YES};
     use objc::{class, msg_send, sel, sel_impl};
@@ -309,7 +387,8 @@ fn pin_to_all_spaces<R: Runtime>(app: &AppHandle<R>) {
     const LEVEL: i64 = 25;
     const CLASS_NAME: &str = "AiwahFloatingPanel";
 
-    let Some(w) = app.get_webview_window(FLOATING_LABEL) else { return };
+    let w = w.clone();
+    let app = w.app_handle().clone();
     let _ = app.run_on_main_thread(move || {
         let Ok(ptr) = w.ns_window() else { return };
         let ns = ptr as *mut Object;
@@ -344,7 +423,7 @@ fn pin_to_all_spaces<R: Runtime>(app: &AppHandle<R>) {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn pin_to_all_spaces<R: Runtime>(_app: &AppHandle<R>) {}
+pub(super) fn pin_window<R: Runtime>(_w: &tauri::WebviewWindow<R>) {}
 
 // ── Start / stop ──────────────────────────────────────────────────────────────
 
@@ -447,7 +526,7 @@ pub async fn floating_action<R: Runtime>(app: &AppHandle<R>, action: &str) -> Re
         "dismiss" => {
             if let Some(p) = take_prompt() {
                 if let Some(call) = p.call {
-                    set_insert(&DISMISSED, &call.app_id);
+                    dismiss(&call);
                 }
                 if let Some(ev) = p.event {
                     set_insert(&PROMPTED_EVENTS, &ev.id);
@@ -485,6 +564,22 @@ pub async fn floating_action<R: Runtime>(app: &AppHandle<R>, action: &str) -> Re
             if crate::audio::recording_commands::is_recording().await {
                 crate::tray::stop_recording_handler(app);
             }
+            Ok(())
+        }
+        "pause" | "resume" => {
+            if !crate::audio::recording_commands::is_recording().await {
+                return Ok(());
+            }
+            let paused = crate::audio::recording_commands::is_recording_paused().await;
+            if action == "pause" && !paused {
+                crate::audio::recording_commands::pause_recording(app.clone()).await?;
+            } else if action == "resume" && paused {
+                crate::audio::recording_commands::resume_recording(app.clone()).await?;
+                super::speakers::mark_active();
+            }
+            let mut st = pill::state();
+            st.paused = action == "pause";
+            pill::sync(app, st);
             Ok(())
         }
         "open" => {
@@ -533,7 +628,10 @@ struct Watch {
     auto_started: HashSet<String>,
     absent_since: Option<Instant>,
     was_recording: bool,
-    recording_app: Option<String>,
+    /// When auto-stop asked the recording to stop (so it is asked once).
+    stop_requested: Option<Instant>,
+    /// What the last tick saw on the microphone, so changes are logged once.
+    last_seen: String,
 }
 
 fn is_browser_or_unknown(call: &DetectedCall) -> bool {
@@ -588,6 +686,47 @@ fn calendar_due<'a>(events: &'a [CalendarEvent], now: DateTime<Utc>, s: &AutoRec
         .min_by_key(|e| e.start)
 }
 
+/// AIWAH: why a running recording should stop on its own, if it should.
+/// - the call app let go of the microphone for 20 s (Windows knows which app holds it);
+/// - nobody spoke for a while: 2 min once the calendar meeting is over, 5 min for a call,
+///   15 min for a recording started by hand with no call. Never while paused.
+fn auto_stop_reason(
+    s: &AutoRecSettings,
+    ctx: &RecordingContext,
+    active: &HashSet<String>,
+    paused: bool,
+    w: &mut Watch,
+    now: DateTime<Utc>,
+) -> Option<String> {
+    if paused || !s.auto_stop {
+        w.absent_since = None;
+        if paused {
+            speakers::mark_active();
+        }
+        return None;
+    }
+    let call_app = ctx.app_id.as_deref().filter(|id| *id != "unknown");
+    match call_app {
+        Some(id) if !active.contains(id) => {
+            let since = *w.absent_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= AUTO_STOP_GRACE {
+                return Some(format!("{} released the microphone", ctx.app_name.as_deref().unwrap_or("the call app")));
+            }
+        }
+        _ => w.absent_since = None,
+    }
+    let silent = speakers::silent_for_secs();
+    let event_over = ctx.event.as_ref().map(|e| now > e.end).unwrap_or(false);
+    let limit = if event_over {
+        SILENT_AFTER_EVENT_END_SECS
+    } else if call_app.is_some() || ctx.source != "manual" {
+        SILENT_CALL_SECS
+    } else {
+        SILENT_MANUAL_SECS
+    };
+    (silent >= limit).then(|| format!("no one has spoken for {} min", silent / 60))
+}
+
 /// Start the watcher. Safe to call once from `setup`.
 pub fn start<R: Runtime>(app: &AppHandle<R>) {
     let app = app.clone();
@@ -600,13 +739,45 @@ pub fn start<R: Runtime>(app: &AppHandle<R>) {
                 let pool = state.db_manager.pool().clone();
                 if !cleaned {
                     meta::cleanup_orphans(&pool).await;
+                    apply_login_start_default(&app, &pool).await;
+                    let (a, p) = (app.clone(), pool.clone());
+                    tauri::async_runtime::spawn(async move { super::model_switch::run(&a, &p).await });
                     cleaned = true;
                 }
-                tick(&app, &pool, &mut w).await;
+                // AIWAH: a panic in one tick must not end the watcher for the rest of the session
+                // (that left the app running with no pop-ups until it was restarted).
+                use futures_util::FutureExt;
+                if std::panic::AssertUnwindSafe(tick(&app, &pool, &mut w)).catch_unwind().await.is_err() {
+                    log::error!("Call watcher tick failed; continuing");
+                }
             }
             tokio::time::sleep(POLL).await;
         }
     });
+}
+
+/// AIWAH: calls are only noticed while the app runs, so start at login is on by default. Until
+/// 0.8.3 onboarding showed it off by mistake; switch it on once for those installs.
+async fn apply_login_start_default<R: Runtime>(app: &AppHandle<R>, pool: &SqlitePool) {
+    let mut s = settings::load(pool).await;
+    if s.login_start_default_applied {
+        return;
+    }
+    s.login_start_default_applied = true;
+    // Dev builds never register themselves to start at login.
+    if !cfg!(debug_assertions) {
+        use tauri_plugin_autostart::ManagerExt;
+        match app.autolaunch().enable() {
+            Ok(()) => {
+                s.start_at_login = true;
+                log::info!("Start at login turned on");
+            }
+            Err(e) => log::warn!("Could not turn on start at login: {}", e),
+        }
+    }
+    if let Err(e) = settings::save(pool, &s).await {
+        log::warn!("{}", e);
+    }
 }
 
 async fn refresh_calendar(pool: &SqlitePool, w: &mut Watch) {
@@ -654,7 +825,8 @@ async fn tick<R: Runtime>(app: &AppHandle<R>, pool: &SqlitePool, w: &mut Watch) 
     }
 
     // Nothing to watch: keep only receipts/expiry handling.
-    let detection_on = s.prompt_on_mic || s.auto_record_calendar;
+    // AIWAH: Meet auto-record needs detection too (it stayed off when prompts were turned off).
+    let detection_on = s.prompt_on_mic || s.auto_record_calendar || s.auto_record_meet;
     let users: Vec<mic::MicUser> = if detection_on || recording_now {
         tokio::task::spawn_blocking(mic::active_mic_users).await.unwrap_or_default()
     } else {
@@ -663,12 +835,39 @@ async fn tick<R: Runtime>(app: &AppHandle<R>, pool: &SqlitePool, w: &mut Watch) 
     let users: Vec<mic::MicUser> = users.into_iter().filter(|u| !s.is_app_excluded(&u.display_name, &u.app_id)).collect();
     let active: HashSet<String> = users.iter().map(|u| u.app_id.clone()).collect();
     retain_dismissed(&active);
-    let detected: Option<DetectedCall> = if users.is_empty() {
-        None
+    let mut candidates: Vec<DetectedCall> = if users.is_empty() {
+        Vec::new()
     } else {
         let u = users.clone();
-        tokio::task::spawn_blocking(move || platform::detect_call(&u)).await.ok().flatten()
+        tokio::task::spawn_blocking(move || platform::detect_calls(&u)).await.unwrap_or_default()
     };
+    remember_meet_tabs(&mut candidates, &active);
+    let paused = recording_now && crate::audio::recording_commands::is_recording_paused().await;
+    pill::sync(
+        app,
+        if recording_now && s.show_recording_pill {
+            PillState { recording: true, paused, started_at: meta::current().map(|c| c.started_at) }
+        } else {
+            PillState::default()
+        },
+    );
+    // The most likely call, for naming a recording that is already running.
+    let top: Option<DetectedCall> = candidates.first().cloned();
+    // The most likely call the user has not answered yet, for prompts and auto-record.
+    let detected: Option<DetectedCall> = candidates.iter().find(|c| !is_dismissed(c)).cloned();
+    let seen = candidates
+        .iter()
+        .map(|c| format!("{} ({}{})", c.app_name, c.platform.as_str(), if is_dismissed(c) { ", answered" } else { "" }))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if seen != w.last_seen {
+        if seen.is_empty() {
+            log::info!("Microphone released by call apps");
+        } else {
+            log::info!("Microphone in use by: {}", seen);
+        }
+        w.last_seen = seen;
+    }
     let near_event = event_near(&w.events, now, &s).cloned();
 
     // ── While recording: keep the pill in sync, auto-stop when the call ends ──
@@ -679,7 +878,7 @@ async fn tick<R: Runtime>(app: &AppHandle<R>, pool: &SqlitePool, w: &mut Watch) 
         if meta::current().is_none() {
             // Started from the app itself: remember what call it is, for folders and HQ.
             let mut ctx = manual_ctx();
-            if let Some(call) = &detected {
+            if let Some(call) = &top {
                 ctx.platform = match call.platform {
                     CallPlatform::Other => event_platform(near_event.as_ref()).unwrap_or(CallPlatform::Other),
                     p => p,
@@ -694,7 +893,7 @@ async fn tick<R: Runtime>(app: &AppHandle<R>, pool: &SqlitePool, w: &mut Watch) 
         } else {
             meta::update_current(|ctx| {
                 if ctx.platform == CallPlatform::Other {
-                    if let Some(call) = &detected {
+                    if let Some(call) = &top {
                         if call.platform != CallPlatform::Other {
                             ctx.platform = call.platform;
                             ctx.app_name = Some(call.app_name.clone());
@@ -709,28 +908,17 @@ async fn tick<R: Runtime>(app: &AppHandle<R>, pool: &SqlitePool, w: &mut Watch) 
         }
         let Some(ctx) = meta::current() else { return };
         w.was_recording = true;
-        w.recording_app = ctx.app_id.clone();
         if let Some(ev) = &ctx.event {
             set_insert(&PROMPTED_EVENTS, &ev.id);
         }
 
-        // Stop when the call app releases the microphone (only for recordings started
-        // for a detected app, and only where per-app mic state is known).
-        let auto = s.auto_stop && ctx.source != "manual";
-        match ctx.app_id.as_deref().filter(|id| *id != "unknown") {
-            Some(id) if auto => {
-                if active.contains(id) {
-                    w.absent_since = None;
-                } else {
-                    let since = *w.absent_since.get_or_insert_with(Instant::now);
-                    if since.elapsed() >= AUTO_STOP_GRACE {
-                        log::info!("Call app released the microphone; stopping the recording");
-                        w.absent_since = None;
-                        crate::tray::stop_recording_handler(app);
-                    }
-                }
+        if let Some(reason) = auto_stop_reason(&s, &ctx, &active, paused, w, now) {
+            if w.stop_requested.map(|t| t.elapsed() > Duration::from_secs(60)).unwrap_or(true) {
+                log::info!("Stopping the recording automatically: {}", reason);
+                w.stop_requested = Some(Instant::now());
+                w.absent_since = None;
+                crate::tray::stop_recording_handler(app);
             }
-            _ => w.absent_since = None,
         }
         if current.mode != "saved" {
             set_state(app, recording_state("recording", &ctx));
@@ -741,14 +929,14 @@ async fn tick<R: Runtime>(app: &AppHandle<R>, pool: &SqlitePool, w: &mut Watch) 
     }
 
     if w.was_recording {
-        // Recording just ended. If the call app is still on the mic (stopped by hand),
-        // don't ask again for this call.
+        // Recording just ended. Calls still on the mic (stopped by hand) are not asked about or
+        // auto-recorded again; before, a Meet stopped by hand could start recording again at once.
+        // Dismissed by call key (app + Meet code), so the browser's next Meet still prompts.
         w.was_recording = false;
         w.absent_since = None;
-        if let Some(id) = w.recording_app.take() {
-            if active.contains(&id) {
-                set_insert(&DISMISSED, &id);
-            }
+        w.stop_requested = None;
+        for c in &candidates {
+            dismiss(c);
         }
         if current.mode == "recording" || current.mode == "starting" {
             set_state(app, FloatingState::hidden());
@@ -775,7 +963,7 @@ async fn tick<R: Runtime>(app: &AppHandle<R>, pool: &SqlitePool, w: &mut Watch) 
         if current.mode == "prompt" {
             if let Some(p) = take_prompt() {
                 if let Some(call) = p.call {
-                    set_insert(&DISMISSED, &call.app_id);
+                    dismiss(&call);
                 }
                 if let Some(ev) = p.event {
                     set_insert(&PROMPTED_EVENTS, &ev.id);
@@ -791,7 +979,7 @@ async fn tick<R: Runtime>(app: &AppHandle<R>, pool: &SqlitePool, w: &mut Watch) 
     }
 
     // ── A call is happening (microphone in use) ──
-    if let Some(call) = detected.as_ref().filter(|c| !set_contains(&DISMISSED, &c.app_id)) {
+    if let Some(call) = detected.as_ref() {
         let platform = match call.platform {
             CallPlatform::Other => event_platform(near_event.as_ref()).unwrap_or(CallPlatform::Other),
             p => p,

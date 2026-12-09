@@ -82,10 +82,15 @@ export interface AutoRecSettings {
   excludedKeywords: string
   /** Launch quietly in the tray at sign-in, so calls are detected. */
   startAtLogin: boolean
+  /** Start at login was switched on once for installs from before 0.8.3. */
+  loginStartDefaultApplied: boolean
+  gemma4SwitchDone: boolean
   /** After a meeting, detect English vs an Indian language (needs the Indian languages pack). */
   detectLanguage: boolean
   /** Indian languages this person speaks in meetings, e.g. ["ml", "ta"]. */
   indicLanguages: string[]
+  /** Write Indian-language meetings' transcripts in English (translated with the summary model). */
+  translateToEnglish: boolean
 }
 
 export const autorec = {
@@ -102,7 +107,7 @@ export const autorec = {
 /** What happens to a meeting's transcript right after it is saved. */
 export interface RoutingState {
   meetingId: string
-  state: "pending" | "detecting" | "transcribing" | "done" | "failed"
+  state: "pending" | "detecting" | "transcribing" | "translating" | "done" | "failed"
   language: string | null
   engine: "parakeet" | "indic" | null
   message: string | null
@@ -250,6 +255,8 @@ export type FloatingAction =
   | "dismiss" // not now (until this app releases the mic)
   | "mute_app" // never ask for this app again (adds it to excludedApps)
   | "stop" // stop recording
+  | "pause" // pause the recording
+  | "resume" // resume a paused recording
   | "open" // bring the main window to front
   | "open_meeting" // saved: open the saved meeting in the main window
 
@@ -260,6 +267,19 @@ export const floating = {
   resize: (width: number, height: number) => invoke<void>("autorec_floating_resize", { width, height }),
   onState: (cb: (s: FloatingState) => void): Promise<UnlistenFn> =>
     listen<FloatingState>("aiwah-floating-state", (e) => cb(e.payload)),
+}
+
+/** The small recording indicator shown on every screen while recording. */
+export interface PillState {
+  recording: boolean
+  paused: boolean
+  startedAt: string | null
+}
+
+export const pill = {
+  state: () => invoke<PillState>("autorec_pill_state"),
+  onState: (cb: (s: PillState) => void): Promise<UnlistenFn> =>
+    listen<PillState>("aiwah-pill-state", (e) => cb(e.payload)),
 }
 
 // ── HQ ─────────────────────────────────────────────────────────────────────────

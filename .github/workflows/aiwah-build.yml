@@ -1,8 +1,9 @@
 name: "Aiwah Minutes - Build (Windows + Apple Silicon)"
 
 # Thin caller of upstream's maintained reusable build (build.yml) so upstream
-# build fixes reach us on every sync. Unsigned; installers are uploaded as
-# workflow artifacts. See AIWAH.md.
+# build fixes reach us on every sync. Windows is unsigned; macOS is signed and
+# notarised when AIWAH_SIGN_MACOS is true. Installers are uploaded as workflow
+# artifacts. See AIWAH.md.
 
 on:
   push:
@@ -34,7 +35,9 @@ jobs:
       build-args: "--target aarch64-apple-darwin --config src-tauri/tauri.aiwah-noupdater.conf.json"
       asset-prefix: "aiwah-minutes"
       upload-artifacts: true
-      sign-binaries: false
+      # AIWAH: Developer ID signing + notarisation, so Gatekeeper opens the app. Set the
+      # repository variable AIWAH_SIGN_MACOS=true once the Apple secrets exist (see AIWAH.md).
+      sign-binaries: ${{ vars.AIWAH_SIGN_MACOS == 'true' }}
     secrets: inherit
 
   build-windows:

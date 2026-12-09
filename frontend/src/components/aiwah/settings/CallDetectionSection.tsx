@@ -174,7 +174,7 @@ export function CallDetectionSection({ api }: { api: AutoRecApi }) {
       <SwitchRow
         id="ar-auto"
         label="Record Google Meet calendar meetings automatically"
-        description="Starts without asking. The recording pill still shows, and you must tell participants the call is recorded."
+        description="Starts without asking. The recording indicator still shows, and you must tell participants the call is recorded."
         checked={s.autoRecordCalendar}
         onChange={(v) => patch({ autoRecordCalendar: v })}
         keywords={["auto", "meet", "calendar"]}
@@ -182,15 +182,15 @@ export function CallDetectionSection({ api }: { api: AutoRecApi }) {
       <SwitchRow
         id="ar-stop"
         label="Stop when the call ends"
-        description="Stops a detected call's recording shortly after the app releases the microphone."
+        description="Stops 20 seconds after the call app releases the microphone, or when no one has spoken for a while (2 min after the calendar meeting ends, 5 min in a call, 15 min otherwise). Never while paused."
         checked={s.autoStop}
         onChange={(v) => patch({ autoStop: v })}
         keywords={["auto stop", "end"]}
       />
       <SwitchRow
         id="ar-pill"
-        label="Show the recording pill"
-        description="A small Recording indicator when Aiwah Minutes is not in front."
+        label="Show the recording indicator"
+        description="A small box with pause and stop on every screen while recording. Drag it anywhere; it remembers the spot."
         checked={s.showRecordingPill}
         onChange={(v) => patch({ showRecordingPill: v })}
         keywords={["floating", "indicator"]}

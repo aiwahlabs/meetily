@@ -191,9 +191,9 @@ pub async fn initialize_fresh_database(app: AppHandle) -> Result<(), String> {
     let pool = db_manager.pool();
     
     let default_summary_model = crate::summary::summary_engine::commands::get_recommended_summary_model_for_current_system()
-        .unwrap_or("qwen3.5:2b");
+        .unwrap_or(crate::summary::summary_engine::models::GEMMA4_E2B);
 
-    // Default Summary Model: Built-in AI (Qwen recommendation for this system)
+    // Default Summary Model: Built-in AI (AIWAH: Gemma 4 E2B)
     if let Err(e) = crate::database::repositories::setting::SettingsRepository::save_model_config(
         pool,
         "builtin-ai",

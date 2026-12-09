@@ -38,14 +38,33 @@ Rules that keep merges cheap:
 ## Building
 
 Run **Actions → "Aiwah Minutes - Build (Windows + Apple Silicon)" → Run workflow**.
-Leave `sign-build` off. The run uploads the installers as workflow artifacts.
+The run uploads the installers as workflow artifacts.
 
 The build passes `src-tauri/tauri.aiwah-noupdater.conf.json` to turn off updater
 artifacts until the fork has its own updater signing key (the
-`TAURI_SIGNING_PRIVATE_KEY` secret). Code signing and notarisation are tracked in
-the HQ project; for now, the builds are unsigned:
+`TAURI_SIGNING_PRIVATE_KEY` secret).
 
-- **macOS:** right-click the app → Open on first launch, or run
+### macOS signing and notarisation
+
+Without it, macOS shows "Apple could not verify ... is free of malware". To turn it
+on, you need a paid Apple Developer Program membership. Add these repository secrets:
+
+| Secret | Value |
+| --- | --- |
+| `APPLE_CERTIFICATE` | Base64 of the "Developer ID Application" certificate exported as `.p12` |
+| `APPLE_CERTIFICATE_PASSWORD` | The `.p12` export password |
+| `KEYCHAIN_PASSWORD` | Any new random string (temporary CI keychain) |
+| `APPLE_ID` | Apple ID email of a team member |
+| `APPLE_PASSWORD` | An app-specific password for that Apple ID |
+| `APPLE_TEAM_ID` | The 10-character team ID |
+
+Then set the repository **variable** `AIWAH_SIGN_MACOS` to `true` and run the build.
+It fails if the app or `.dmg` would be rejected by Gatekeeper.
+
+### Installing unsigned builds
+
+- **macOS:** open the app once and press **Done**, then **System Settings → Privacy &
+  Security → Open Anyway**. Or, after copying it to Applications, run
   `xattr -dr com.apple.quarantine "/Applications/Aiwah Minutes.app"`.
 - **Windows:** SmartScreen → More info → Run anyway.
 
@@ -53,8 +72,10 @@ the HQ project; for now, the builds are unsigned:
 
 - **English meetings:** transcribed locally. After the meeting is saved, the app posts
   the transcript to `POST {HQ}/v1/meetings/ingest`.
-- **Indic meetings** (Malayalam, Tamil, Hindi and others): the recording is uploaded to HQ.
-  HQ transcribes it with Sarvam (company key, server-side) and writes the
-  transcript, summary and action items into the meeting.
+- **Indic meetings** (Malayalam, Tamil, Hindi and others): with the Indian languages pack,
+  IndicConformer transcribes them on the device, then the summary model translates the
+  transcript into English (Settings → "Transcribe into English"; the original is saved as
+  `transcript-original-<code>.json` in the meeting folder). Without the pack, the recording
+  is uploaded to HQ, which transcribes it with Sarvam (company key, server-side).
 - **Credentials:** each user pastes their own HQ API key in Settings → HQ.
   The key never leaves the device except in requests to HQ.

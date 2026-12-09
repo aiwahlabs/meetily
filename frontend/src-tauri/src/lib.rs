@@ -880,6 +880,7 @@ pub fn run() {
             hq::commands::hq_list_targets,
             autorec::commands::autorec_get_floating_state,
             autorec::commands::autorec_floating_action,
+            autorec::commands::autorec_pill_state,
             autorec::commands::autorec_floating_resize,
             autorec::commands::autorec_get_settings,
             autorec::commands::autorec_save_settings,

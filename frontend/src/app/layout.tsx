@@ -85,11 +85,11 @@ function AccountGate({ children }: { children: React.ReactNode }) {
 
 // export { metadata } from './metadata'
 
-// AIWAH: the floating record button window (/floating) renders without the app
+// AIWAH: the call pop-up (/floating) and recording indicator (/recording-pill) render without the app
 // shell, so it never runs onboarding, the sidebar or recording post-processing.
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   const pathname = usePathname()
-  if (pathname?.startsWith('/floating')) {
+  if (pathname?.startsWith('/floating') || pathname?.startsWith('/recording-pill')) {
     return (
       <html lang="en" style={{ background: 'transparent' }}>
         <body className={`${sourceSans3.variable} ${inter.variable} ${manrope.variable} font-sans antialiased`} style={{ background: 'transparent', margin: 0, overflow: 'hidden' }}>
