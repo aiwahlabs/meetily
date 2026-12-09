@@ -331,6 +331,17 @@ fn find_ffmpeg_in_extracted_dir(
 
 /// Verify FFmpeg binary is functional (runs -version successfully)
 fn verify_ffmpeg_binary(path: &std::path::PathBuf) -> bool {
+    // AIWAH: a cross-build (e.g. arm64 app on an Intel runner) cannot run the target's binary;
+    // accept it when it is a plausibly sized file.
+    let host = std::env::var("HOST").unwrap_or_default();
+    let target = std::env::var("TARGET").unwrap_or_default();
+    if !host.is_empty() && !target.is_empty() && host != target {
+        let ok = std::fs::metadata(path).map(|m| m.len() > 1_000_000).unwrap_or(false);
+        if ok {
+            println!("cargo:warning=✅ FFmpeg binary present (cross-build {} -> {}, not run)", host, target);
+        }
+        return ok;
+    }
     match std::process::Command::new(path)
         .arg("-version")
         .output()
