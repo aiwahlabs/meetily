@@ -596,17 +596,22 @@ jobs:
 
           # Build llama-helper from workspace root
           # llama.cpp's bundled cpp-httplib does not compile against OpenSSL 4 (const X509_NAME); the helper never uses HTTPS, so build it without OpenSSL.
-          CMAKE_DISABLE_FIND_PACKAGE_OpenSSL=TRUE cargo build --release -p llama-helper $LLAMA_FEATURES
-
-          # Determine target triple and binary extension
+          # AIWAH: build for the requested target, so an Intel runner still ships an arm64 helper.
           TARGET="${{ inputs.target }}"
-          if [[ -z "$TARGET" ]]; then
-            TARGET=$(rustc -vV | grep "host:" | awk '{print $2}')
+          HOST=$(rustc -vV | grep "host:" | awk '{print $2}')
+          if [[ -z "$TARGET" || "$TARGET" == "$HOST" ]]; then
+            TARGET="$HOST"
+            CMAKE_DISABLE_FIND_PACKAGE_OpenSSL=TRUE cargo build --release -p llama-helper $LLAMA_FEATURES
+            OUT=target/release/llama-helper
+          else
+            CMAKE_DISABLE_FIND_PACKAGE_OpenSSL=TRUE cargo build --release -p llama-helper --target "$TARGET" $LLAMA_FEATURES
+            OUT=target/$TARGET/release/llama-helper
           fi
 
           # Copy binary to binaries directory
           mkdir -p frontend/src-tauri/binaries
-          cp target/release/llama-helper frontend/src-tauri/binaries/llama-helper-${TARGET}
+          cp "$OUT" frontend/src-tauri/binaries/llama-helper-${TARGET}
+          file frontend/src-tauri/binaries/llama-helper-${TARGET}
 
           echo "Copied llama-helper to frontend/src-tauri/binaries/llama-helper-${TARGET}"
           ls -la frontend/src-tauri/binaries/

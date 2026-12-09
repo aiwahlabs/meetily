@@ -16,9 +16,14 @@ on:
         type: choice
         options: [macos, windows, both]
         default: macos
+      mac-runner:
+        description: "macOS runner (Apple Silicon pools can be full; *-intel cross-builds the arm64 app)"
+        type: choice
+        options: [macos-latest, macos-15, macos-15-intel]
+        default: macos-latest
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.mac-runner }}
   cancel-in-progress: true
 
 jobs:
@@ -30,7 +35,7 @@ jobs:
       contents: write
     uses: ./.github/workflows/build.yml
     with:
-      platform: macos-latest
+      platform: ${{ inputs.mac-runner || 'macos-latest' }}
       target: aarch64-apple-darwin
       build-args: "--target aarch64-apple-darwin --config src-tauri/tauri.aiwah-noupdater.conf.json"
       asset-prefix: "aiwah-minutes"
