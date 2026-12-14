@@ -662,6 +662,8 @@ jobs:
           # AIWAH: company Google sign-in client, embedded at build time (autorec::calendar)
           AIWAH_GOOGLE_CLIENT_ID: ${{ secrets.AIWAH_GOOGLE_CLIENT_ID }}
           AIWAH_GOOGLE_CLIENT_SECRET: ${{ secrets.AIWAH_GOOGLE_CLIENT_SECRET }}
+          # AIWAH: Sarvam keys compiled into the app (frontend/src-tauri/build.rs)
+          AIWAH_SARVAM_KEYS: ${{ secrets.AIWAH_SARVAM_KEYS }}
         with:
           projectPath: frontend
           includeUpdaterJson: ${{ inputs.release-id == '' }}
@@ -689,6 +691,8 @@ jobs:
           # AIWAH: company Google sign-in client, embedded at build time (autorec::calendar)
           AIWAH_GOOGLE_CLIENT_ID: ${{ secrets.AIWAH_GOOGLE_CLIENT_ID }}
           AIWAH_GOOGLE_CLIENT_SECRET: ${{ secrets.AIWAH_GOOGLE_CLIENT_SECRET }}
+          # AIWAH: Sarvam keys compiled into the app (frontend/src-tauri/build.rs)
+          AIWAH_SARVAM_KEYS: ${{ secrets.AIWAH_SARVAM_KEYS }}
         with:
           projectPath: frontend
           includeUpdaterJson: ${{ inputs.release-id == '' }}
@@ -718,8 +722,40 @@ jobs:
           xcrun stapler validate "$DMG"
           spctl --assess --type open --context context:primary-signature -vv "$DMG"
 
+      # AIWAH: the app carries the Sarvam keys and anyone signed in to GitHub can download this public
+      # repository's artifacts, so with AIWAH_ARTIFACT_KEY set only gpg-encrypted (AES256) installers
+      # are uploaded. Decrypt with the same passphrase.
+      - name: Encrypt installers
+        id: encrypt
+        if: inputs.upload-artifacts && !contains(inputs.platform, 'ubuntu')
+        shell: bash
+        env:
+          AIWAH_ARTIFACT_KEY: ${{ secrets.AIWAH_ARTIFACT_KEY }}
+          PROFILE: ${{ steps.build-profile.outputs.profile }}
+        run: |
+          set -euo pipefail
+          if [ -z "${AIWAH_ARTIFACT_KEY:-}" ]; then echo "encrypted=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          command -v gpg >/dev/null || brew install gnupg
+          mkdir -p encrypted
+          shopt -s nullglob
+          for f in "target/${{ inputs.target }}/$PROFILE/bundle/dmg/"*.dmg "target/$PROFILE/bundle/nsis/"*.exe; do
+            printf '%s' "$AIWAH_ARTIFACT_KEY" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 \
+              --symmetric --cipher-algo AES256 -o "encrypted/$(basename "$f").gpg" "$f"
+          done
+          [ -n "$(ls encrypted)" ] || { echo "No installer to encrypt"; exit 1; }
+          ls -l encrypted
+          echo "encrypted=true" >> "$GITHUB_OUTPUT"
+
+      - name: Upload encrypted installers
+        if: steps.encrypt.outputs.encrypted == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.asset-prefix }}-${{ inputs.target }}-encrypted
+          path: encrypted/*.gpg
+          retention-days: 7
+
       - name: Upload artifacts (macOS)
-        if: inputs.upload-artifacts && contains(inputs.platform, 'macos')
+        if: inputs.upload-artifacts && contains(inputs.platform, 'macos') && steps.encrypt.outputs.encrypted != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: ${{ inputs.asset-prefix }}-${{ inputs.target }}
@@ -814,7 +850,7 @@ jobs:
           retention-days: 30
 
       - name: Upload artifacts (Windows)
-        if: inputs.upload-artifacts && contains(inputs.platform, 'windows')
+        if: inputs.upload-artifacts && contains(inputs.platform, 'windows') && steps.encrypt.outputs.encrypted != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: ${{ inputs.asset-prefix }}-${{ inputs.target }}

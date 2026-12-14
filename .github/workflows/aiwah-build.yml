@@ -3,7 +3,7 @@ name: "Aiwah Minutes - Build (Windows + Apple Silicon)"
 # Thin caller of upstream's maintained reusable build (build.yml) so upstream
 # build fixes reach us on every sync. Windows is unsigned; macOS is signed and
 # notarised when AIWAH_SIGN_MACOS is true. Installers are uploaded as workflow
-# artifacts. See AIWAH.md.
+# artifacts, encrypted when AIWAH_ARTIFACT_KEY is set. See AIWAH.md.
 
 on:
   push:

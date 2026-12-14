@@ -44,6 +44,18 @@ The build passes `src-tauri/tauri.aiwah-noupdater.conf.json` to turn off updater
 artifacts until the fork has its own updater signing key (the
 `TAURI_SIGNING_PRIVATE_KEY` secret).
 
+### Sarvam keys
+
+The app carries its Sarvam keys. Locally the build reads the git-ignored
+`frontend/src-tauri/keys/sarvam.txt` (one key per line); CI reads the repository secret
+`AIWAH_SARVAM_KEYS` (comma separated). The build log shows only their number.
+
+This repository is public, and anyone signed in to GitHub can download its workflow
+artifacts. With the secret `AIWAH_ARTIFACT_KEY` set, the run uploads only
+gpg-encrypted installers (`*-encrypted` artifact). Decrypt with
+`gpg --pinentry-mode loopback -o <installer> -d <installer>.gpg` and that passphrase.
+Never attach a build with keys to a public GitHub release.
+
 ### macOS signing and notarisation
 
 Without it, macOS shows "Apple could not verify ... is free of malware". To turn it
