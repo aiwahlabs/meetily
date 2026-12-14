@@ -1,5 +1,6 @@
 'use client';
 
+import { setAutoSummary } from '@/lib/aiwah/api';
 import React, { createContext, useContext, useState, useEffect, useCallback, useMemo, ReactNode, useRef } from 'react';
 import { TranscriptModelProps } from '@/components/TranscriptSettings';
 import { SelectedDevices } from '@/components/DeviceSelection';
@@ -111,8 +112,8 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
 
   // Transcript model configuration state
   const [transcriptModelConfig, setTranscriptModelConfig] = useState<TranscriptModelProps>({
-    provider: 'parakeet',
-    model: 'parakeet-tdt-0.6b-v3-int8',
+    provider: 'cohere',
+    model: 'cohere-transcribe-2.0-nano-int8',
     apiKey: null
   });
 
@@ -162,10 +163,15 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
   const [isAutoSummary, setisAutoSummary] = useState<boolean>(() => {
     if (typeof window !== 'undefined') {
       const saved = localStorage.getItem('isAutoSummary');
-      return saved !== null ? saved === 'true' : false
+      return saved !== null ? saved === 'true' : true // AIWAH: on unless switched off
     }
-    return false;
+    return true;
   });
+
+  // AIWAH: the app writes the summary after a call even when no page is open, so it needs the switch too.
+  useEffect(() => {
+    setAutoSummary(isAutoSummary).catch(() => {});
+  }, [isAutoSummary]);
 
   // Beta features state (localStorage)
   const [betaFeatures, setBetaFeatures] = useState<BetaFeatures>(() => {
@@ -203,8 +209,8 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
         if (config) {
           console.log('[ConfigContext] Loaded saved transcript config:', config);
           setTranscriptModelConfig({
-            provider: config.provider || 'parakeet',
-            model: config.model || 'parakeet-tdt-0.6b-v3-int8',
+            provider: config.provider || 'cohere',
+            model: config.model || 'cohere-transcribe-2.0-nano-int8',
             apiKey: config.apiKey || null
           });
         }
@@ -322,6 +328,19 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
     };
 
     loadAllApiKeys();
+  }, []);
+
+  // The backend moved live transcription to another engine (Parakeet to Cohere migration)
+  useEffect(() => {
+    let cleanup: (() => void) | undefined;
+    import('@tauri-apps/api/event')
+      .then(({ listen }) =>
+        listen<{ provider: TranscriptModelProps['provider']; model: string }>('transcript-config-updated', (event) => {
+          setTranscriptModelConfig((prev) => ({ ...prev, provider: event.payload.provider, model: event.payload.model }));
+        })
+      )
+      .then((fn) => { cleanup = fn; });
+    return () => cleanup?.();
   }, []);
 
   // Listen for model config updates from other components

@@ -203,15 +203,11 @@ impl AudioDeviceMonitor {
     /// both entries go stale). The monitor loop picks this up on its next
     /// poll cycle.
     pub fn notify_mic_swapped(&self, new_mic_name: String, new_system_name: Option<String>) {
+        // AIWAH: an empty mic name means "mic unchanged" (system-only swap), on every platform.
         if let Ok(mut mailbox) = self.device_update_mailbox.lock() {
-            #[cfg(not(target_os = "linux"))]
-            { *mailbox = Some((new_mic_name, new_system_name)); }
-            #[cfg(target_os = "linux")]
-            {
-                let pending = mailbox.get_or_insert_with(|| (String::new(), None));
-                if !new_mic_name.is_empty() { pending.0 = new_mic_name; }
-                if new_system_name.is_some() { pending.1 = new_system_name; }
-            }
+            let pending = mailbox.get_or_insert_with(|| (String::new(), None));
+            if !new_mic_name.is_empty() { pending.0 = new_mic_name; }
+            if new_system_name.is_some() { pending.1 = new_system_name; }
         }
     }
 
@@ -337,7 +333,6 @@ impl AudioDeviceMonitor {
                     for dev in &mut monitored_devices {
                         match dev.device_type {
                             DeviceMonitorType::Microphone => {
-                                #[cfg(target_os = "linux")]
                                 if new_mic_name.is_empty() { continue; }
                                 info!("[DEVICE_MONITOR] Updated tracked mic: '{}' → '{}' (hot-swap)", dev.name, new_mic_name);
                                 *dev = MonitoredDevice::new(new_mic_name.clone(), dev.device_type.clone());

@@ -50,6 +50,12 @@ pub async fn autorec_save_settings<R: Runtime>(
     let stored = settings::load(state.db_manager.pool()).await;
     settings.login_start_default_applied |= stored.login_start_default_applied;
     settings.gemma4_switch_done |= stored.gemma4_switch_done;
+    settings.cohere_switch_done |= stored.cohere_switch_done;
+    settings.indic_switch_done |= stored.indic_switch_done;
+    // Changed only by `aiwah_set_auto_summary` (the switch in model settings).
+    settings.auto_summary = stored.auto_summary;
+    // Changed only by `hq_set_combine_recordings` (Settings → HQ Workshop).
+    settings.combine_recordings = stored.combine_recordings;
     {
         use tauri_plugin_autostart::ManagerExt;
         let launcher = app.autolaunch();
@@ -100,6 +106,10 @@ pub struct DetectionReport {
     pub mic_users: Vec<MicUser>,
     pub detected: Option<DetectedCall>,
     pub per_app_supported: bool,
+    /// Every app on the microphone as the watcher sees it, most likely call first.
+    pub calls: Vec<DetectedCall>,
+    /// What each browser on the microphone has open (tab titles other than Meet are not listed).
+    pub browsers: Vec<platform::BrowserReport>,
 }
 
 /// "Test detection" in Settings: what the app sees right now.
@@ -107,8 +117,24 @@ pub struct DetectionReport {
 pub async fn autorec_detect_now() -> Result<DetectionReport, String> {
     let users = tokio::task::spawn_blocking(mic::active_mic_users).await.map_err(|e| e.to_string())?;
     let u = users.clone();
-    let detected = tokio::task::spawn_blocking(move || platform::detect_call(&u)).await.map_err(|e| e.to_string())?;
-    Ok(DetectionReport { mic_users: users, detected, per_app_supported: cfg!(target_os = "windows") })
+    let (calls, browsers) = tokio::task::spawn_blocking(move || {
+        let browsers = u
+            .iter()
+            .filter_map(|m| m.exe_name.as_deref())
+            .filter(|e| platform::is_browser_exe(e))
+            .map(platform::browser_report)
+            .collect::<Vec<_>>();
+        (platform::detect_calls(&u), browsers)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(DetectionReport {
+        mic_users: users,
+        detected: calls.first().cloned(),
+        per_app_supported: cfg!(target_os = "windows"),
+        calls,
+        browsers,
+    })
 }
 
 /// Open an https link (a meeting link) in the default browser.
@@ -161,14 +187,17 @@ pub async fn autorec_record_event<R: Runtime>(
     watcher::record_event(&app, state.db_manager.pool(), &event_id).await
 }
 
-/// Language routing of a just-saved meeting (the meeting page waits for "done" before it
-/// writes the summary). `null` when routing never ran for it in this session.
+/// After-call transcription of a just-saved meeting (the meeting page follows it, then loads
+/// the transcript and the summary). A failure from an earlier session is remembered.
 #[tauri::command]
-pub async fn aiwah_routing_state(meeting_id: String) -> Result<Option<super::router::RoutingState>, String> {
-    Ok(super::router::state_of(&meeting_id))
+pub async fn aiwah_routing_state(
+    state: tauri::State<'_, AppState>,
+    meeting_id: String,
+) -> Result<Option<super::router::RoutingState>, String> {
+    Ok(super::router::state_for(state.db_manager.pool(), &meeting_id).await)
 }
 
-/// Language and engine of a meeting's transcript, e.g. ("ml", "indic").
+/// Language and engine of a meeting's transcript, e.g. ("ml", "sarvam").
 #[tauri::command]
 pub async fn aiwah_meeting_language(
     state: tauri::State<'_, AppState>,
@@ -177,7 +206,34 @@ pub async fn aiwah_meeting_language(
     Ok(super::router::meeting_language(state.db_manager.pool(), &meeting_id).await)
 }
 
-// ── Indian languages pack (IndicConformer + language detection model) ─────────
+/// Transcribe a meeting's saved audio again after a failure; then summary and HQ sync follow.
+#[tauri::command]
+pub async fn aiwah_retry_transcription<R: Runtime>(app: AppHandle<R>, meeting_id: String) -> Result<(), String> {
+    crate::hq::retry_transcription(&app, &meeting_id);
+    Ok(())
+}
+
+/// The "auto summary" switch lives in the page's local storage; the app needs it too, to decide
+/// whether to write the summary on its own after a call.
+#[tauri::command]
+pub async fn aiwah_set_auto_summary(state: tauri::State<'_, AppState>, enabled: bool) -> Result<(), String> {
+    let pool = state.db_manager.pool();
+    let mut s = settings::load(pool).await;
+    if s.auto_summary != enabled {
+        s.auto_summary = enabled;
+        settings::save(pool, &s).await?;
+    }
+    Ok(())
+}
+
+/// Sarvam usage per compiled-in key (Sarvam has no usage API, so this is counted locally).
+#[tauri::command]
+pub async fn aiwah_sarvam_usage(state: tauri::State<'_, AppState>) -> Result<crate::speech_models::sarvam_usage::UsageReport, String> {
+    Ok(crate::speech_models::sarvam_usage::report(state.db_manager.pool(), crate::speech_models::sarvam::KeyPool::global()).await)
+}
+
+// ── Language-detection model (the only model Indian-language meetings need on this device) ──
+// The command names keep the old "pack" wording so the frontend contract stays the same.
 
 static INDIC_DOWNLOAD: std::sync::Mutex<Option<tokio_util::sync::CancellationToken>> = std::sync::Mutex::new(None);
 
@@ -188,43 +244,41 @@ pub struct IndicPackStatus {
     pub bytes_on_disk: u64,
     pub download_bytes: u64,
     pub downloading: bool,
+    /// Sarvam keys are compiled into this build.
+    pub transcription_ready: bool,
 }
 
-fn indic_status<R: Runtime>(app: &AppHandle<R>) -> Result<IndicPackStatus, String> {
-    let dir = super::router::indic_models_dir(app).ok_or("App data folder is not available")?;
-    let st = crate::indic_engine::model::status(&dir);
+fn indic_status<R: Runtime>(app: &AppHandle<R>) -> IndicPackStatus {
     let lid = super::router::lid_pack_status(app);
-    Ok(IndicPackStatus {
-        installed: st.installed && lid.installed,
-        bytes_on_disk: st.bytes_on_disk + lid.bytes_on_disk,
-        download_bytes: st.total_bytes + lid.download_bytes,
+    IndicPackStatus {
+        installed: lid.installed,
+        bytes_on_disk: lid.bytes_on_disk,
+        download_bytes: lid.download_bytes,
         downloading: INDIC_DOWNLOAD.lock().map(|g| g.is_some()).unwrap_or(false),
-    })
+        transcription_ready: !crate::speech_models::sarvam::KeyPool::global().is_empty(),
+    }
 }
 
 #[tauri::command]
 pub async fn indic_pack_status<R: Runtime>(app: AppHandle<R>) -> Result<IndicPackStatus, String> {
-    indic_status(&app)
+    Ok(indic_status(&app))
 }
 
-/// Download (or resume) the pack. Progress: "indic-pack-progress" { downloaded, total } bytes.
+/// Download (or resume) the language-detection model. Progress: "indic-pack-progress" { downloaded, total } bytes.
 #[tauri::command]
 pub async fn indic_pack_download<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
     use tauri::Emitter;
     super::require_signed_in(&app).await?;
-    let dir = super::router::indic_models_dir(&app).ok_or("App data folder is not available")?;
     let token = {
         let mut g = INDIC_DOWNLOAD.lock().map_err(|_| "Download state is unavailable")?;
         if g.is_some() {
-            return Err("The Indian languages pack is already downloading.".into());
+            return Err("The language model is already downloading.".into());
         }
         let t = tokio_util::sync::CancellationToken::new();
         *g = Some(t.clone());
         t
     };
-    let lid = super::router::lid_pack_status(&app);
-    let indic_total = crate::indic_engine::model::total_bytes();
-    let total = indic_total + lid.download_bytes;
+    let total = super::router::lid_pack_status(&app).download_bytes;
     let last = std::sync::atomic::AtomicU64::new(0);
     let emit_progress = |downloaded: u64| {
         // At most one event per ~2 MB so the UI is not flooded.
@@ -234,19 +288,7 @@ pub async fn indic_pack_download<R: Runtime>(app: AppHandle<R>) -> Result<(), St
             let _ = app.emit("indic-pack-progress", serde_json::json!({ "downloaded": downloaded, "total": total }));
         }
     };
-    let result = async {
-        crate::indic_engine::model::download(&dir, &token, |done, _| emit_progress(done))
-            .await
-            .map_err(|e| {
-                if crate::indic_engine::model::is_download_cancelled(&e) {
-                    "Download cancelled".to_string()
-                } else {
-                    e.to_string()
-                }
-            })?;
-        super::router::download_lid_model(&app, &token, |done| emit_progress(indic_total + done)).await
-    }
-    .await;
+    let result = super::router::download_lid_model(&app, &token, emit_progress).await;
     if let Ok(mut g) = INDIC_DOWNLOAD.lock() {
         *g = None;
     }
@@ -263,15 +305,12 @@ pub async fn indic_pack_cancel() -> Result<(), String> {
     Ok(())
 }
 
-/// Remove the IndicConformer files (the language model is kept if Whisper uses it too).
+/// Remove the language-detection model (kept if the user's Whisper models include it).
 #[tauri::command]
 pub async fn indic_pack_delete<R: Runtime>(app: AppHandle<R>) -> Result<IndicPackStatus, String> {
     if INDIC_DOWNLOAD.lock().map(|g| g.is_some()).unwrap_or(false) {
         return Err("Cancel the download first.".into());
     }
-    let dir = super::router::indic_models_dir(&app).ok_or("App data folder is not available")?;
-    // The marker saying the pack owns the language model lives in `dir`; check it first.
     super::router::delete_lid_model(&app);
-    crate::indic_engine::model::delete(&dir).map_err(|e| e.to_string())?;
-    indic_status(&app)
+    Ok(indic_status(&app))
 }

@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect } from 'react';
 import {
   ArrowLeft,
   Building2,
@@ -47,40 +47,6 @@ export default function SettingsRoute() {
   const { transcriptModelConfig, setTranscriptModelConfig } = useConfig();
   const autorec = useAutoRec();
   const hq = useHqForm();
-  const scroller = useRef<HTMLDivElement>(null);
-
-  // The app shell never scrolls (body and <main> are overflow-hidden), so this wrapper is the
-  // scroll container. SettingsPage's own scroll-spy observes the window viewport and does not
-  // follow it, so keep the section list highlighted from the wrapper's scroll position.
-  useEffect(() => {
-    const el = scroller.current;
-    if (!el) return;
-    const on = ['bg-accent', 'font-medium', 'text-foreground'];
-    const off = ['text-muted-foreground', 'hover:bg-accent/60', 'hover:text-foreground'];
-    const sync = () => {
-      const secs = Array.from(el.querySelectorAll<HTMLElement>('[data-settings-section]')).filter((n) => n.offsetParent !== null);
-      if (!secs.length) return;
-      const line = el.getBoundingClientRect().top + el.clientHeight * 0.4;
-      let id = secs[0].id;
-      for (const n of secs) if (n.getBoundingClientRect().top <= line) id = n.id;
-      if (el.scrollTop + el.clientHeight >= el.scrollHeight - 4) id = secs[secs.length - 1].id;
-      const buttons = Array.from(el.querySelectorAll<HTMLButtonElement>('nav[aria-label="Settings sections"] button'));
-      buttons.forEach((b, i) => {
-        const active = SECTIONS[i] && `settings-${SECTIONS[i].id}` === id;
-        b.classList.remove(...(active ? off : on));
-        b.classList.add(...(active ? on : off));
-        if (active) b.setAttribute('aria-current', 'true');
-        else b.removeAttribute('aria-current');
-      });
-    };
-    sync();
-    el.addEventListener('scroll', sync, { passive: true });
-    window.addEventListener('resize', sync);
-    return () => {
-      el.removeEventListener('scroll', sync);
-      window.removeEventListener('resize', sync);
-    };
-  }, []);
 
   // AIWAH: /settings#indian-languages opens at that section.
   useEffect(() => {
@@ -110,7 +76,7 @@ export default function SettingsRoute() {
   }, [setTranscriptModelConfig]);
 
   return (
-    <div ref={scroller} className="h-screen overflow-y-auto bg-background">
+    <div className="h-screen overflow-y-auto bg-background">
       <div className="mx-auto max-w-4xl px-6 py-6">
         <Button variant="ghost" size="sm" className="-ml-2 mb-3" onClick={() => router.back()}>
           <ArrowLeft aria-hidden />

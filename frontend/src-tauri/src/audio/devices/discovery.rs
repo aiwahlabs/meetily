@@ -56,6 +56,21 @@ pub async fn list_audio_devices() -> Result<Vec<AudioDevice>> {
         }
     }
 
+    // AIWAH: flag the devices the OS currently uses so the pickers can show what Automatic means.
+    #[cfg(not(target_os = "linux"))]
+    {
+        use super::configuration::DeviceType;
+        let defaults = [
+            (DeviceType::Input, super::microphone::default_input_device().ok().map(|d| d.name)),
+            (DeviceType::Output, super::speakers::default_output_device().ok().map(|d| d.name)),
+        ];
+        for device in devices.iter_mut() {
+            device.is_default = defaults
+                .iter()
+                .any(|(kind, name)| *kind == device.device_type && name.as_deref() == Some(device.name.as_str()));
+        }
+    }
+
     Ok(devices)
 }
 

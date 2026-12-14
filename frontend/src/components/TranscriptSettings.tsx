@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from './ui-legacy/select';
 import { Input } from './ui-legacy/input';
 import { Button } from './ui-legacy/button';
@@ -10,10 +11,13 @@ import { ParakeetModelManager } from './ParakeetModelManager';
 
 
 export interface TranscriptModelProps {
-    provider: 'localWhisper' | 'parakeet' | 'deepgram' | 'elevenLabs' | 'groq' | 'openai';
+    provider: 'cohere' | 'localWhisper' | 'parakeet' | 'deepgram' | 'elevenLabs' | 'groq' | 'openai';
     model: string;
     apiKey?: string | null;
 }
+
+const COHERE_MODEL = 'cohere-transcribe-2.0-nano-int8';
+const isLocal = (p: string) => p === 'cohere' || p === 'localWhisper' || p === 'parakeet';
 
 export interface TranscriptSettingsProps {
     transcriptModelConfig: TranscriptModelProps;
@@ -34,7 +38,7 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
     }, [transcriptModelConfig.provider]);
 
     useEffect(() => {
-        if (transcriptModelConfig.provider === 'localWhisper' || transcriptModelConfig.provider === 'parakeet') {
+        if (isLocal(transcriptModelConfig.provider)) {
             setApiKey(null);
         }
     }, [transcriptModelConfig.provider]);
@@ -50,7 +54,51 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
             setApiKey(null);
         }
     };
+    const [cohereInstalled, setCohereInstalled] = useState<boolean | null>(null);
+    const [cohereProgress, setCohereProgress] = useState<number | null>(null);
+    const [cohereError, setCohereError] = useState<string | null>(null);
+
+    const selectCohere = () => {
+        if (transcriptModelConfig.provider !== 'cohere') {
+            setTranscriptModelConfig({ ...transcriptModelConfig, provider: 'cohere', model: COHERE_MODEL });
+            onModelSelect?.();
+        }
+    };
+
+    useEffect(() => {
+        if (uiProvider !== 'cohere') return;
+        invoke<boolean>('cohere_has_available_models')
+            .then((ok) => {
+                setCohereInstalled(ok);
+                if (ok) selectCohere();
+            })
+            .catch(() => setCohereInstalled(false));
+    }, [uiProvider]);
+
+    useEffect(() => {
+        const unlisten = listen<{ progress: number; status: string }>('cohere-model-download-progress', (e) => {
+            setCohereProgress(e.payload.status === 'downloading' ? e.payload.progress : null);
+        });
+        return () => { unlisten.then((fn) => fn()); };
+    }, []);
+
+    const downloadCohere = async () => {
+        setCohereError(null);
+        setCohereProgress(0);
+        try {
+            await invoke('cohere_download_model');
+            const ok = await invoke<boolean>('cohere_has_available_models');
+            setCohereInstalled(ok);
+            if (ok) selectCohere();
+        } catch (e) {
+            setCohereError(String(e));
+        } finally {
+            setCohereProgress(null);
+        }
+    };
+
     const modelOptions = {
+        cohere: [], // Single model, handled below
         localWhisper: [], // Model selection handled by ModelManager component
         parakeet: [], // Model selection handled by ParakeetModelManager component
         deepgram: ['nova-2-phonecall'],
@@ -112,7 +160,7 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
                                 onValueChange={(value) => {
                                     const provider = value as TranscriptModelProps['provider'];
                                     setUiProvider(provider);
-                                    if (provider !== 'localWhisper' && provider !== 'parakeet') {
+                                    if (!isLocal(provider)) {
                                         fetchApiKey(provider);
                                     }
                                 }}
@@ -121,7 +169,8 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
                                     <SelectValue placeholder="Select provider" />
                                 </SelectTrigger>
                                 <SelectContent>
-                                    <SelectItem value="parakeet">⚡ Parakeet (Recommended - Real-time / Accurate)</SelectItem>
+                                    <SelectItem value="cohere">Cohere Transcribe (Recommended, English)</SelectItem>
+                                    <SelectItem value="parakeet">⚡ Parakeet</SelectItem>
                                     <SelectItem value="localWhisper">🏠 Local Whisper (High Accuracy)</SelectItem>
                                     {/* <SelectItem value="deepgram">☁️ Deepgram (Backup)</SelectItem>
                                     <SelectItem value="elevenLabs">☁️ ElevenLabs</SelectItem>
@@ -130,7 +179,7 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
                                 </SelectContent>
                             </Select>
 
-                            {uiProvider !== 'localWhisper' && uiProvider !== 'parakeet' && (
+                            {!isLocal(uiProvider) && (
                                 <Select
                                     value={transcriptModelConfig.model}
                                     onValueChange={(value) => {
@@ -159,6 +208,21 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
                                 onModelSelect={handleWhisperModelSelect}
                                 autoSave={true}
                             />
+                        </div>
+                    )}
+
+                    {uiProvider === 'cohere' && cohereInstalled !== null && (
+                        <div className="mt-4 mx-1 text-sm text-muted-foreground">
+                            {cohereInstalled ? (
+                                <p>Cohere Transcribe 2.0 nano transcribes English and other languages on this device after the call. Indian-language meetings are transcribed online by Sarvam and written in English.</p>
+                            ) : (
+                                <div className="flex items-center gap-3">
+                                    <Button type="button" size="sm" onClick={downloadCohere} disabled={cohereProgress !== null}>
+                                        {cohereProgress !== null ? `Downloading… ${cohereProgress}%` : 'Download Cohere Transcribe (about 650 MB)'}
+                                    </Button>
+                                    {cohereError && <span className="text-red-600">{cohereError}</span>}
+                                </div>
+                            )}
                         </div>
                     )}
 

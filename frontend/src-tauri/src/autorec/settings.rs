@@ -21,7 +21,8 @@ pub struct AutoRecSettings {
     /// in (no calendar event needed, no pop-up). On by default; meetings whose calendar title
     /// matches an excluded keyword and excluded apps are still skipped.
     pub auto_record_meet: bool,
-    /// Stop automatically when the call app releases the microphone (Windows).
+    /// Stop automatically as soon as the call ends: its app lets go of the microphone or, for
+    /// Google Meet, its call tab is gone. Nobody has to speak. (Name kept for saved settings.)
     pub auto_stop: bool,
     /// Remind the user to tell participants the call is recorded.
     pub consent_reminder: bool,
@@ -37,16 +38,23 @@ pub struct AutoRecSettings {
     /// onboarding showed it off by mistake. After that the user's choice stands.
     pub login_start_default_applied: bool,
     /// After a meeting, detect whether it was in English or an Indian language (needs the
-    /// Indian languages pack). Off: the meeting language picker decides.
+    /// language-detection model). Off: the meeting language picker decides.
     pub detect_language: bool,
     /// Indian languages this person speaks in meetings (codes like "ml"); detection only
-    /// chooses between English and these.
+    /// chooses between English and these. Those meetings go to Sarvam.
     pub indic_languages: Vec<String>,
-    /// AIWAH: write Indian-language meetings' transcripts in English (translated with the
-    /// summary model after IndicConformer). Off: the transcript stays in the spoken language.
-    pub translate_to_english: bool,
+    /// AIWAH: write the summary on its own once a call's transcript is ready (also when the
+    /// meeting page is never opened). Mirrors the "auto summary" switch in model settings.
+    pub auto_summary: bool,
     /// AIWAH: built-in Qwen was switched to Gemma 4 E2B once (0.9.0).
     pub gemma4_switch_done: bool,
+    /// AIWAH: live transcription was moved from Parakeet to Cohere Transcribe once (0.10.0).
+    pub cohere_switch_done: bool,
+    /// AIWAH: the IndicConformer model folder was deleted once (Sarvam replaced it).
+    pub indic_switch_done: bool,
+    /// AIWAH: let HQ combine this recording with teammates' recordings of the same call.
+    /// Off: every recording is sent as private. Changed only by `hq_set_combine_recordings`.
+    pub combine_recordings: bool,
 }
 
 impl Default for AutoRecSettings {
@@ -66,8 +74,11 @@ impl Default for AutoRecSettings {
             login_start_default_applied: false,
             detect_language: true,
             indic_languages: vec!["ml".into(), "ta".into(), "hi".into(), "te".into(), "kn".into()],
-            translate_to_english: true,
+            auto_summary: true,
             gemma4_switch_done: false,
+            cohere_switch_done: false,
+            indic_switch_done: false,
+            combine_recordings: true,
         }
     }
 }
@@ -132,6 +143,14 @@ pub async fn save(pool: &SqlitePool, settings: &AutoRecSettings) -> Result<(), S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn combining_is_on_by_default_and_for_old_saved_settings() {
+        assert!(AutoRecSettings::default().combine_recordings);
+        // Settings saved before this field existed.
+        let old: AutoRecSettings = serde_json::from_str(r#"{"promptOnMic": false}"#).unwrap();
+        assert!(old.combine_recordings && !old.prompt_on_mic);
+    }
 
     #[test]
     fn exclusions() {

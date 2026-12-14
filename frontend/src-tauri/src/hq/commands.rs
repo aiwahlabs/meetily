@@ -152,3 +152,41 @@ pub async fn hq_sync_pending<R: Runtime>(app: AppHandle<R>, state: tauri::State<
     let pool = state.db_manager.pool().clone();
     process_pending(&app, &pool).await
 }
+
+// ── Duplicate recordings of the same call ──────────────────────────────────────
+
+/// Settings → HQ Workshop: "Combine with teammates' recordings of the same call".
+#[tauri::command]
+pub async fn hq_get_combine_recordings(state: tauri::State<'_, AppState>) -> Result<bool, String> {
+    Ok(crate::autorec::settings::load(state.db_manager.pool()).await.combine_recordings)
+}
+
+#[tauri::command]
+pub async fn hq_set_combine_recordings(state: tauri::State<'_, AppState>, enabled: bool) -> Result<bool, String> {
+    let pool = state.db_manager.pool();
+    let mut s = crate::autorec::settings::load(pool).await;
+    if s.combine_recordings != enabled {
+        s.combine_recordings = enabled;
+        crate::autorec::settings::save(pool, &s).await?;
+    }
+    Ok(enabled)
+}
+
+/// "Keep separate from teammates' recordings" for one meeting. Applies the next time it is sent.
+#[tauri::command]
+pub async fn hq_set_meeting_private(
+    state: tauri::State<'_, AppState>,
+    meeting_id: String,
+    private: bool,
+) -> Result<(), String> {
+    crate::autorec::meta::set_private(state.db_manager.pool(), &meeting_id, private).await
+}
+
+/// The per-meeting switch and what HQ did with the recording (joined a teammate's meeting or not).
+#[tauri::command]
+pub async fn hq_get_call_state(
+    state: tauri::State<'_, AppState>,
+    meeting_id: String,
+) -> Result<crate::autorec::meta::HqCallState, String> {
+    Ok(crate::autorec::meta::get_hq_call_state(state.db_manager.pool(), &meeting_id).await)
+}

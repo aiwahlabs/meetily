@@ -9,8 +9,12 @@ import { Label } from '@/components/ui-legacy/label';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui-legacy/tooltip';
 import Analytics from '@/lib/analytics';
 import {
+  AUTOMATIC_MIC_LABEL,
+  AUTOMATIC_SYSTEM_LABEL,
   AudioDevice,
+  DevicesInUse,
   SelectedDevices,
+  fetchRecordingDevices,
   decodeDeviceOption,
   deviceLabel,
   encodeDeviceOption,
@@ -48,6 +52,8 @@ export function DeviceSelection({ selectedDevices, onDeviceChange, disabled = fa
   const [audioLevels, setAudioLevels] = useState<Map<string, AudioLevelData>>(new Map());
   const [isMonitoring, setIsMonitoring] = useState(false);
   const [showLevels, setShowLevels] = useState(false);
+  // AIWAH: what the running recording captures from (null when not recording)
+  const [inUse, setInUse] = useState<DevicesInUse | null>(null);
 
   // Filter devices by type
   const inputDevices = devices.filter(device => device.device_type === 'Input');
@@ -73,6 +79,34 @@ export function DeviceSelection({ selectedDevices, onDeviceChange, disabled = fa
   useEffect(() => {
     fetchDevices();
   }, []);
+
+  // AIWAH: show the devices in use, updated when headphones are plugged in or out
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    fetchRecordingDevices().then((current) => { if (!cancelled) setInUse(current); });
+    listen<DevicesInUse>('recording-devices-changed', (event) => {
+      setInUse(event.payload);
+      fetchDevices();
+    }).then((fn) => { if (cancelled) fn(); else unlisten = fn; }).catch(console.error);
+    const stopped = listen('recording-stopped', () => setInUse(null))
+      .then((fn) => { if (cancelled) fn(); return fn; })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+      unlisten?.();
+      stopped.then((fn) => fn?.());
+    };
+  }, []);
+
+  // Line under a picker: the device in use now, or what Automatic currently resolves to.
+  const inUseText = (role: 'Input' | 'Output', selected: string | null): string | null => {
+    const live = role === 'Input' ? inUse?.microphone : inUse?.system;
+    if (live) return live.label;
+    if (selected !== null) return null;
+    const current = devices.find(d => d.device_type === role && d.is_default);
+    return current ? deviceLabel(current) : null;
+  };
 
   // Set up audio level event listener
   useEffect(() => {
@@ -287,7 +321,7 @@ export function DeviceSelection({ selectedDevices, onDeviceChange, disabled = fa
                 </button>
               </TooltipTrigger>
               <TooltipContent className="max-w-xs">
-                Choose a mic to record. Default follows your system’s selected microphone.
+                Automatic uses the microphone your system is using, and switches when you plug in or remove headphones, even mid-meeting. Pick a device to keep it fixed.
               </TooltipContent>
             </Tooltip>
           </div>
@@ -300,7 +334,7 @@ export function DeviceSelection({ selectedDevices, onDeviceChange, disabled = fa
               <SelectValue placeholder="Select Microphone" />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value={encodeDeviceOption(null)}>Default Microphone</SelectItem>
+              <SelectItem value={encodeDeviceOption(null)}>{AUTOMATIC_MIC_LABEL}</SelectItem>
               {selectedDevices.micDevice &&
                 !isDeviceAvailable(devices, 'Input', selectedDevices.micDevice) && (
                   <SelectItem value={encodeDeviceOption(selectedDevices.micDevice)}>
@@ -317,6 +351,11 @@ export function DeviceSelection({ selectedDevices, onDeviceChange, disabled = fa
               ))}
             </SelectContent>
           </Select>
+          {inUseText('Input', selectedDevices.micDevice) && (
+            <p className="text-xs text-gray-500" aria-live="polite">
+              {inUse?.microphone ? 'Recording from' : 'In use now'}: {inUseText('Input', selectedDevices.micDevice)}
+            </p>
+          )}
           {inputDevices.length === 0 && (
             <p className="text-xs text-gray-500">No microphone devices found</p>
           )}
@@ -375,7 +414,7 @@ export function DeviceSelection({ selectedDevices, onDeviceChange, disabled = fa
                 </button>
               </TooltipTrigger>
               <TooltipContent className="max-w-xs">
-                Choose audio to record. Default follows your system’s selected output.
+                Automatic records the audio playing on your headphones or speakers, and switches when you plug in or remove headphones, even mid-meeting. Pick a device to keep it fixed.
               </TooltipContent>
             </Tooltip>
           </div>
@@ -389,7 +428,7 @@ export function DeviceSelection({ selectedDevices, onDeviceChange, disabled = fa
               <SelectValue placeholder="Select System Audio" />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value={encodeDeviceOption(null)}>Default System Audio</SelectItem>
+              <SelectItem value={encodeDeviceOption(null)}>{AUTOMATIC_SYSTEM_LABEL}</SelectItem>
               {selectedDevices.systemDevice &&
                 !isDeviceAvailable(devices, 'Output', selectedDevices.systemDevice) && (
                   <SelectItem value={encodeDeviceOption(selectedDevices.systemDevice)}>
@@ -407,6 +446,11 @@ export function DeviceSelection({ selectedDevices, onDeviceChange, disabled = fa
             </SelectContent>
           </Select>
 
+          {inUseText('Output', selectedDevices.systemDevice) && (
+            <p className="text-xs text-gray-500" aria-live="polite">
+              {inUse?.system ? 'Recording from' : 'In use now'}: {inUseText('Output', selectedDevices.systemDevice)}
+            </p>
+          )}
           {outputDevices.length === 0 && (
             <p className="text-xs text-gray-500">No system audio devices found</p>
           )}

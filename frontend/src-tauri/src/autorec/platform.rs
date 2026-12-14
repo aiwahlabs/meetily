@@ -2,8 +2,10 @@
 //!
 //! Maps apps that currently use the microphone (see `mic`) to a call platform. Dedicated call apps
 //! are recognised by exe / package name; browsers are resolved through visible window titles
-//! (Windows only; macOS would need Screen Recording permission so we do not try).
+//! (Windows: UI Automation reads the browser's tab strip, so a Meet tab is found even when it is
+//! not in front; macOS asks the browser through AppleScript).
 
+use crate::autorec::browser_tabs::{self, BrowserScan};
 use crate::autorec::mic::MicUser;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -72,6 +74,10 @@ pub struct DetectedCall {
     pub app_name: String,
     pub app_id: String,
     pub window_title: Option<String>,
+    /// How a browser call was recognised: "browser tab", "app window" or "window title".
+    pub via: Option<String>,
+    /// The browser's tabs were read (UI Automation worked), so "no Meet tab" is a real answer.
+    pub tabs_checked: bool,
 }
 
 /// Result of classifying an app by its exe name / package family name.
@@ -139,6 +145,75 @@ fn classify_title(title: &str) -> Option<CallPlatform> {
     }
 }
 
+/// A browser tab title that is a Google Meet call ("Meet - abc-defg-hij", "Meet – Weekly sync"),
+/// not the Meet home page ("Google Meet").
+pub fn is_meet_call_title(tab_title: &str) -> bool {
+    let lower = tab_title.trim().to_lowercase();
+    // Chrome prefixes an unread count: "(2) Meet - ...".
+    let lower = match lower.strip_prefix('(').and_then(|r| r.split_once(')')) {
+        Some((n, rest)) if n.chars().all(|c| c.is_ascii_digit()) => rest.trim_start().to_string(),
+        _ => lower,
+    };
+    ["meet - ", "meet \u{2013} ", "meet \u{2014} "].iter().any(|p| lower.starts_with(p))
+}
+
+/// AIWAH: the Google Meet call in a browser's windows, with how it was recognised.
+/// 1. a tab the browser marks as capturing whose title is a Meet call;
+/// 2. an installed Meet app window (no tab strip), or any window title when the tabs were not readable;
+/// 3. when no tab is marked as capturing at all, any Meet call tab (even behind other tabs).
+fn meet_in_scan(scan: &BrowserScan) -> Option<(String, &'static str)> {
+    if let Some(t) = scan.tabs().find(|t| t.capturing && is_meet_call_title(&t.title)) {
+        return Some((t.title.clone(), "browser tab"));
+    }
+    for w in &scan.windows {
+        if w.tabs.is_empty() && classify_title(&w.title) == Some(CallPlatform::GoogleMeet) {
+            return Some((w.title.clone(), if scan.uia_ok { "app window" } else { "window title" }));
+        }
+    }
+    if !scan.tabs().any(|t| t.capturing) {
+        if let Some(t) = scan.tabs().find(|t| is_meet_call_title(&t.title)) {
+            return Some((t.title.clone(), "browser tab"));
+        }
+    }
+    None
+}
+
+/// Whether a Meet call is still open in the browser `exe`: `Some(false)` only when its tabs were
+/// read and none is a call; `None` when that is unknown (UI Automation unavailable).
+pub fn meet_live(exe: &str) -> Option<bool> {
+    let scan = browser_tabs::scan(exe);
+    scan.uia_ok.then(|| meet_in_scan(&scan).is_some())
+}
+
+/// What "Test detection" shows for a browser using the microphone. Other tabs' titles are not listed.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserReport {
+    pub browser: String,
+    pub tabs_readable: bool,
+    pub window_count: usize,
+    pub tab_count: usize,
+    pub meet_tab: Option<String>,
+    pub via: Option<String>,
+}
+
+pub fn browser_report(exe: &str) -> BrowserReport {
+    let scan = browser_tabs::scan(exe);
+    let hit = meet_in_scan(&scan);
+    BrowserReport {
+        browser: browser_name(exe),
+        tabs_readable: scan.uia_ok,
+        window_count: scan.windows.len(),
+        tab_count: scan.tabs().count(),
+        meet_tab: hit.as_ref().map(|h| h.0.clone()),
+        via: hit.map(|h| h.1.to_string()),
+    }
+}
+
+pub fn is_browser_exe(exe: &str) -> bool {
+    BROWSER_EXES.contains(&exe.to_lowercase().as_str())
+}
+
 fn browser_name(exe: &str) -> String {
     match exe {
         "chrome.exe" => "Chrome",
@@ -165,6 +240,44 @@ pub fn meet_code(title: &str) -> Option<String> {
                 && w.chars().all(|c| c == '-' || c.is_ascii_lowercase())
         })
         .map(str::to_string)
+}
+
+/// AIWAH: a Google Meet code from a link, a conference id or any text, in lowercase
+/// ("https://meet.google.com/ABC-defg-hij?authuser=1" -> "abc-defg-hij"). Case does not matter here.
+pub fn normalize_meet_code(text: &str) -> Option<String> {
+    meet_code(&text.trim().to_lowercase())
+}
+
+/// AIWAH: the numeric meeting id of a Zoom link ("https://acme.zoom.us/j/123456789?pwd=x").
+pub fn zoom_meeting_id(url: &str) -> Option<String> {
+    let lower = url.to_lowercase();
+    if !(lower.contains("zoom.us") || lower.contains("zoom.com")) {
+        return None;
+    }
+    let rest = lower.split("/j/").nth(1)?;
+    let id: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    (id.len() >= 8).then_some(id)
+}
+
+/// AIWAH: the room of a meeting link: a Meet code or a Zoom id. `None` for other links.
+pub fn conference_code_from_url(url: &str) -> Option<String> {
+    match platform_from_url(url)? {
+        CallPlatform::GoogleMeet => normalize_meet_code(url),
+        CallPlatform::Zoom => zoom_meeting_id(url),
+        _ => None,
+    }
+}
+
+/// AIWAH: the room of a calendar event: Google's `conferenceData.conferenceId` when it is a Meet
+/// code or a Zoom id, else the code in the event's meeting link.
+pub fn conference_code_from_event(conference_id: Option<&str>, meeting_url: Option<&str>) -> Option<String> {
+    let from_id = conference_id.map(str::trim).filter(|s| !s.is_empty()).and_then(|id| {
+        normalize_meet_code(id).or_else(|| {
+            let digits: String = id.chars().filter(|c| !c.is_whitespace()).collect();
+            (digits.len() >= 9 && digits.len() <= 12 && digits.chars().all(|c| c.is_ascii_digit())).then_some(digits)
+        })
+    });
+    from_id.or_else(|| meeting_url.and_then(conference_code_from_url))
 }
 
 /// Pick the most likely call from current mic users. None if no mic users.
@@ -196,34 +309,58 @@ pub fn detect_calls(users: &[MicUser]) -> Vec<DetectedCall> {
                     app_name: p.label().to_string(),
                     app_id: u.app_id.clone(),
                     window_title: None,
+                    via: None,
+                    tabs_checked: false,
                 },
             ),
             AppClass::Browser => {
                 let exe = u.exe_name.clone().unwrap_or_default();
-                let w = windows.get_or_insert_with(enumerate_windows);
-                let hit = w
-                    .iter()
-                    .filter(|(_, e)| *e == exe)
-                    .find_map(|(t, _)| classify_title(t).map(|p| (p, t.clone())));
-                match hit {
-                    Some((p, title)) => (
+                let scan = browser_tabs::scan(&exe);
+                let tabs_checked = scan.uia_ok;
+                if let Some((title, via)) = meet_in_scan(&scan) {
+                    (
                         1,
                         DetectedCall {
-                            platform: p,
-                            app_name: p.label().to_string(),
+                            platform: CallPlatform::GoogleMeet,
+                            app_name: CallPlatform::GoogleMeet.label().to_string(),
                             app_id: u.app_id.clone(),
                             window_title: Some(title),
+                            via: Some(via.to_string()),
+                            tabs_checked,
                         },
-                    ),
-                    None => (
-                        3,
-                        DetectedCall {
-                            platform: CallPlatform::Other,
-                            app_name: browser_name(&exe),
-                            app_id: u.app_id.clone(),
-                            window_title: None,
-                        },
-                    ),
+                    )
+                } else {
+                    // Teams / Zoom in the browser show in the window title. A Meet title is not
+                    // trusted here when the tabs were read and none of them is a call.
+                    let w = windows.get_or_insert_with(enumerate_windows);
+                    let hit = w
+                        .iter()
+                        .filter(|(_, e)| *e == exe)
+                        .find_map(|(t, _)| classify_title(t).filter(|p| !(tabs_checked && *p == CallPlatform::GoogleMeet)).map(|p| (p, t.clone())));
+                    match hit {
+                        Some((p, title)) => (
+                            1,
+                            DetectedCall {
+                                platform: p,
+                                app_name: p.label().to_string(),
+                                app_id: u.app_id.clone(),
+                                window_title: Some(title),
+                                via: Some("window title".to_string()),
+                                tabs_checked,
+                            },
+                        ),
+                        None => (
+                            3,
+                            DetectedCall {
+                                platform: CallPlatform::Other,
+                                app_name: browser_name(&exe),
+                                app_id: u.app_id.clone(),
+                                window_title: None,
+                                via: None,
+                                tabs_checked,
+                            },
+                        ),
+                    }
                 }
             }
             // macOS only says "some app has the mic": look for an open Meet tab instead.
@@ -235,6 +372,8 @@ pub fn detect_calls(users: &[MicUser]) -> Vec<DetectedCall> {
                         app_name: CallPlatform::GoogleMeet.label().to_string(),
                         app_id: u.app_id.clone(),
                         window_title: Some(title),
+                        via: Some("browser tab".to_string()),
+                        tabs_checked: true,
                     },
                 ),
                 None => (
@@ -244,6 +383,8 @@ pub fn detect_calls(users: &[MicUser]) -> Vec<DetectedCall> {
                         app_name: "Unknown app".to_string(),
                         app_id: u.app_id.clone(),
                         window_title: None,
+                        via: None,
+                        tabs_checked: false,
                     },
                 ),
             },
@@ -258,6 +399,8 @@ pub fn detect_calls(users: &[MicUser]) -> Vec<DetectedCall> {
                     },
                     app_id: u.app_id.clone(),
                     window_title: None,
+                    via: None,
+                    tabs_checked: false,
                 },
             ),
         };
@@ -491,11 +634,97 @@ mod tests {
         assert_eq!(classify_title("Meeting notes - Google Docs"), None);
     }
 
+    fn tab(title: &str, capturing: bool) -> browser_tabs::BrowserTab {
+        browser_tabs::BrowserTab { title: title.to_string(), selected: false, capturing }
+    }
+
+    fn scan_of(windows: Vec<(&str, Vec<browser_tabs::BrowserTab>)>) -> BrowserScan {
+        BrowserScan {
+            uia_ok: true,
+            windows: windows
+                .into_iter()
+                .map(|(t, tabs)| browser_tabs::BrowserWindow { title: t.to_string(), tabs })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn meet_call_tab_titles() {
+        assert!(is_meet_call_title("Meet - abc-defg-hij"));
+        assert!(is_meet_call_title("Meet \u{2013} Weekly sync"));
+        assert!(is_meet_call_title("(3) Meet - abc-defg-hij"));
+        assert!(!is_meet_call_title("Google Meet"));
+        assert!(!is_meet_call_title("Meeting notes - Google Docs"));
+        assert!(!is_meet_call_title("Inbox - Gmail"));
+    }
+
+    #[test]
+    fn meet_tab_behind_another_tab_is_found() {
+        let scan = scan_of(vec![(
+            "Inbox - Gmail - Google Chrome",
+            vec![tab("Inbox - Gmail", false), tab("Meet - abc-defg-hij", false)],
+        )]);
+        assert_eq!(meet_in_scan(&scan).map(|h| h.0), Some("Meet - abc-defg-hij".to_string()));
+    }
+
+    #[test]
+    fn meet_home_page_and_other_capturing_tab_are_not_a_call() {
+        let scan = scan_of(vec![(
+            "Google Meet - Google Chrome",
+            vec![tab("Google Meet", false), tab("Voice recorder", true)],
+        )]);
+        assert!(meet_in_scan(&scan).is_none());
+        // A capturing Meet tab wins; a Meet tab that is not capturing is ignored when another tab is.
+        let scan = scan_of(vec![("x", vec![tab("Meet - abc-defg-hij", false), tab("Voice recorder", true)])]);
+        assert!(meet_in_scan(&scan).is_none());
+        let scan = scan_of(vec![("x", vec![tab("Meet - abc-defg-hij", true), tab("Voice recorder", true)])]);
+        assert!(meet_in_scan(&scan).is_some());
+    }
+
+    #[test]
+    fn meet_app_window_has_no_tab_strip() {
+        let scan = scan_of(vec![("Meet - abc-defg-hij", vec![])]);
+        assert_eq!(meet_in_scan(&scan).map(|h| h.1), Some("app window"));
+        let none = scan_of(vec![("Inbox - Gmail - Google Chrome", vec![tab("Inbox - Gmail", false)])]);
+        assert!(meet_in_scan(&none).is_none());
+    }
+
     #[test]
     fn meet_codes() {
         assert_eq!(meet_code("Meet - abc-defg-hij - Google Chrome").as_deref(), Some("abc-defg-hij"));
         assert_eq!(meet_code("Meet \u{2013} Weekly sync - Google Chrome"), None);
         assert_eq!(meet_code("Inbox - Gmail"), None);
+    }
+
+    #[test]
+    fn meet_code_normalisation() {
+        assert_eq!(normalize_meet_code("https://meet.google.com/ABC-defg-hij?authuser=1").as_deref(), Some("abc-defg-hij"));
+        assert_eq!(normalize_meet_code("  Abc-Defg-Hij ").as_deref(), Some("abc-defg-hij"));
+        assert_eq!(normalize_meet_code("meet.google.com/lookup/abc123"), None);
+        assert_eq!(normalize_meet_code("abcdefghij"), None);
+        assert_eq!(normalize_meet_code(""), None);
+    }
+
+    #[test]
+    fn zoom_ids_and_link_codes() {
+        assert_eq!(zoom_meeting_id("https://acme.zoom.us/j/123456789?pwd=x").as_deref(), Some("123456789"));
+        assert_eq!(zoom_meeting_id("https://zoom.us/j/12"), None);
+        assert_eq!(zoom_meeting_id("https://example.com/j/123456789"), None);
+        assert_eq!(conference_code_from_url("https://meet.google.com/abc-defg-hij").as_deref(), Some("abc-defg-hij"));
+        assert_eq!(conference_code_from_url("https://us02web.zoom.us/j/98765432101").as_deref(), Some("98765432101"));
+        assert_eq!(conference_code_from_url("https://teams.microsoft.com/l/meetup-join/x"), None);
+    }
+
+    #[test]
+    fn event_conference_code_prefers_the_id_then_the_link() {
+        let link = Some("https://meet.google.com/aaa-bbbb-ccc");
+        assert_eq!(conference_code_from_event(Some("xyz-wxyz-xyz"), link).as_deref(), Some("xyz-wxyz-xyz"));
+        assert_eq!(conference_code_from_event(None, link).as_deref(), Some("aaa-bbbb-ccc"));
+        assert_eq!(conference_code_from_event(Some("  "), link).as_deref(), Some("aaa-bbbb-ccc"));
+        // Not a Meet code or Zoom id (e.g. a Teams id): ignored, link decides.
+        assert_eq!(conference_code_from_event(Some("19:meeting_abc@thread.v2"), None), None);
+        assert_eq!(conference_code_from_event(Some("123 456 7890"), None).as_deref(), Some("1234567890"));
+        assert_eq!(conference_code_from_event(None, None), None);
     }
 
     #[test]
@@ -518,5 +747,33 @@ mod tests {
         ];
         assert_eq!(detect_call(&users).unwrap().platform, CallPlatform::Zoom);
         assert!(detect_call(&[]).is_none());
+    }
+
+    /// Run by hand while a call (or a test page) is open: what the watcher would see right now.
+    #[test]
+    #[ignore]
+    fn print_live_detection() {
+        let users = crate::autorec::mic::active_mic_users();
+        let t = std::time::Instant::now();
+        let calls = detect_calls(&users);
+        let took = t.elapsed();
+        println!("mic users: {:?}", users.iter().map(|u| u.display_name.clone()).collect::<Vec<_>>());
+        for c in &calls {
+            println!(
+                "app={:?} platform={:?} is_meet={} meet_tab={:?} via={:?} tabs_checked={}",
+                c.app_name,
+                c.platform,
+                c.platform == CallPlatform::GoogleMeet,
+                c.window_title,
+                c.via,
+                c.tabs_checked
+            );
+        }
+        for u in &users {
+            if let Some(exe) = u.exe_name.as_deref().filter(|e| is_browser_exe(e)) {
+                println!("{:?} meet_live={:?}", browser_report(exe), meet_live(exe));
+            }
+        }
+        println!("detect took {:?}", took);
     }
 }

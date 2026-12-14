@@ -13,8 +13,9 @@ import { AvatarStack } from '@/components/ui/avatar-stack'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { cn } from '@/lib/utils'
+import { clock, evStart } from './layout'
 
-const time = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+const time = (iso: string) => clock(new Date(iso))
 
 function dayKey(d: Date) {
   return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`
@@ -42,7 +43,7 @@ function keyOf(a: EventAttendee): ResponseKey {
   return a.response && a.response in RESPONSE ? (a.response as ResponseKey) : 'needsAction'
 }
 
-function AttendeeList({ attendees }: { attendees: EventAttendee[] }) {
+export function AttendeeList({ attendees }: { attendees: EventAttendee[] }) {
   if (attendees.length === 0) {
     return <p className="text-meta text-muted-foreground">No guests on this event.</p>
   }
@@ -102,9 +103,9 @@ function EventRow({
 }) {
   const [open, setOpen] = useState(!!defaultOpen)
   const start = new Date(e.start).getTime()
-  const live = start <= now && new Date(e.end).getTime() > now
+  const live = !e.allDay && start <= now && new Date(e.end).getTime() > now
   const mins = Math.round((start - now) / 60_000)
-  const soon = !live && mins >= 0 && mins <= 15
+  const soon = !e.allDay && !live && mins >= 0 && mins <= 15
   const people = e.attendees.filter((a) => !a.isSelf)
   const stack = people.map((a) => ({ name: a.name || a.email }))
   const panelId = `ev-${e.id}`
@@ -130,9 +131,7 @@ function EventRow({
           <div className="min-w-0 flex-1">
             <p className="truncate text-body font-medium text-foreground">{e.title || 'Untitled event'}</p>
             <p className="flex items-center gap-2 text-meta text-muted-foreground">
-              <span className="tabular-nums">
-                {time(e.start)} – {time(e.end)}
-              </span>
+              <span className="tabular-nums">{e.allDay ? 'All day' : `${time(e.start)} – ${time(e.end)}`}</span>
               {people.length > 0 && (
                 <span>
                   · {people.length} {people.length === 1 ? 'guest' : 'guests'}
@@ -197,7 +196,7 @@ export function ScheduleList({
   const groups = useMemo(() => {
     const map = new Map<string, { date: Date; items: CalendarEvent[] }>()
     for (const e of events) {
-      const d = new Date(e.start)
+      const d = evStart(e)
       const k = dayKey(d)
       if (!map.has(k)) map.set(k, { date: d, items: [] })
       map.get(k)!.items.push(e)

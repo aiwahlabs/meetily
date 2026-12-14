@@ -32,6 +32,7 @@ pub mod hardware_detector;
 pub mod system_detector;
 pub mod system_audio_commands;
 pub mod device_monitor;  // NEW: Device disconnect/reconnect monitoring
+pub mod device_follow;   // AIWAH: follow default devices (headphones in/out) while recording
 pub mod playback_monitor; // NEW: Playback device detection for BT warnings
 
 // Transcription module (provider abstraction, engine management, worker pool)
@@ -42,6 +43,9 @@ pub(crate) mod common;
 
 // Shared constants
 pub mod constants;
+
+// AIWAH: transcribe a saved recording (post-call, re-transcribe, import)
+pub mod post_transcribe;
 
 // Retranscription module (re-process stored audio with different settings)
 pub mod retranscription;

@@ -7,6 +7,7 @@ import { Button } from '@/components/ui/button';
 import { Alert } from '@/components/ui/alert';
 import { Avatar } from '@/components/ui/avatar';
 import { account, ALLOWED_DOMAIN, type AccountStatus } from '@/lib/aiwah/api';
+import { useMyAvatarSrc } from '@/lib/aiwah/avatar';
 
 export interface GoogleSignInCardProps {
   onSignedIn?: (s: AccountStatus) => void;
@@ -53,6 +54,7 @@ export function GoogleSignInCard({
   const [error, setError] = useState<string | null>(null);
   // Lets Cancel ignore a sign-in that is still pending in the backend.
   const attemptRef = useRef(0);
+  const avatarSrc = useMyAvatarSrc(status?.signedIn ? status : null);
   const onSignedInRef = useRef(onSignedIn);
   onSignedInRef.current = onSignedIn;
 
@@ -112,7 +114,7 @@ export function GoogleSignInCard({
     return (
       <AuthCard title="You're signed in" description="Signed in with Google." logo={logo}>
         <div className="flex items-center gap-3 rounded-xl bg-muted/50 p-3 ring-1 ring-border">
-          <Avatar seed={email || 'user'} src={status.picture ?? undefined} name={status.name ?? email} size={36} />
+          <Avatar seed={email || 'user'} src={avatarSrc} name={status.name ?? email} size={36} />
           <div className="min-w-0 flex-1">
             {status.name && <p className="truncate text-body font-medium text-foreground">{status.name}</p>}
             <p className="truncate text-sub text-muted-foreground">{email}</p>

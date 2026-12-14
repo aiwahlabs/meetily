@@ -8,10 +8,6 @@ import { useRecordingState, RecordingStatus } from '@/contexts/RecordingStateCon
 import { storageService } from '@/services/storageService';
 import { transcriptService } from '@/services/transcriptService';
 import Analytics from '@/lib/analytics';
-import {
-  applyPinnedSummaryLanguageToMeeting,
-  detectAndCacheSummaryLanguage,
-} from '@/lib/summary-language-preferences';
 
 type SummaryStatus = 'idle' | 'processing' | 'summarizing' | 'regenerating' | 'completed' | 'error';
 
@@ -146,7 +142,7 @@ export function useRecordingStop(
       console.log('Recording already stopped by RecordingControls, processing transcription...');
 
       // Wait for transcription to complete
-      setStatus(RecordingStatus.PROCESSING_TRANSCRIPTS, 'Waiting for transcription...');
+      setStatus(RecordingStatus.PROCESSING_TRANSCRIPTS, 'Finishing the recording...');
       console.log('Waiting for transcription to complete...');
 
       const MAX_WAIT_TIME = 60000; // 60 seconds maximum wait (increased for longer processing)
@@ -203,9 +199,7 @@ export function useRecordingStop(
         console.warn('⏰ Transcription wait timeout reached after', elapsedTime, 'ms');
       } else {
         console.log('✅ Transcription completed after', elapsedTime, 'ms');
-        // Wait longer for any late transcript segments (increased from 1s to 4s)
-        console.log('⏳ Waiting for late transcript segments...');
-        await new Promise(resolve => setTimeout(resolve, 4000));
+        // AIWAH: nothing is transcribed during the call, so there are no late live segments to wait for.
       }
 
       // Final buffer flush: process ALL remaining transcripts regardless of timing
@@ -265,30 +259,6 @@ export function useRecordingStop(
             throw new Error('No meeting ID received from save operation');
           }
 
-          let shouldDetectSummaryLanguage = false;
-          try {
-            shouldDetectSummaryLanguage = !(await applyPinnedSummaryLanguageToMeeting(meetingId));
-          } catch (error) {
-            console.warn('Failed to apply pinned summary language preference for new meeting:', error);
-            toast.warning('Could not apply default summary language', {
-              description: 'The meeting was saved, but the default summary language was not applied.',
-            });
-          }
-
-          if (shouldDetectSummaryLanguage) {
-            try {
-              await detectAndCacheSummaryLanguage(
-                meetingId,
-                freshTranscripts.map(t => t.text)
-              );
-            } catch (error) {
-              console.warn('Failed to detect summary language for new meeting:', error);
-              toast.warning('Could not detect summary language', {
-                description: 'The meeting was saved, but Auto could not detect the summary language.',
-              });
-            }
-          }
-
           console.log('✅ Successfully saved COMPLETE meeting with ID:', meetingId);
           console.log('   Transcripts:', freshTranscripts.length);
           console.log('   folder_path:', folderPath);
@@ -324,7 +294,7 @@ export function useRecordingStop(
 
           // Show success toast with navigation option
           toast.success('Recording saved successfully!', {
-            description: `${freshTranscripts.length} transcript segments saved.`,
+            description: 'The transcript and summary are written in the background.',
             action: {
               label: 'View Meeting',
               onClick: () => {

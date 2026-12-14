@@ -20,15 +20,16 @@ import { useMeetingOperations } from '@/hooks/meeting-details/useMeetingOperatio
 import { useConfig } from '@/contexts/ConfigContext';
 import { useLanguageRouting } from '@/components/aiwah/useLanguageRouting';
 import { Loader } from '@/components/ui/loader';
+import { Progress } from '@/components/ui/progress';
+import { Button } from '@/components/ui/button';
 
 export default function PageContent({
   meeting,
   summaryData,
   initialSummary,
-  shouldAutoGenerate = false,
-  onAutoGenerateComplete,
   onMeetingUpdated,
   onRefetchTranscripts,
+  onRefetchSummary,
   // Pagination props for efficient transcript loading
   segments,
   hasMore,
@@ -40,10 +41,10 @@ export default function PageContent({
   meeting: any;
   summaryData: MeetingSummary | null;
   initialSummary: SummaryProcessResponse | null;
-  shouldAutoGenerate?: boolean;
-  onAutoGenerateComplete?: () => void;
   onMeetingUpdated?: () => Promise<void>;
   onRefetchTranscripts?: () => Promise<void>;
+  /** AIWAH: reload the summary the app starts on its own after the call's transcript is ready. */
+  onRefetchSummary?: () => Promise<void>;
   // Pagination props
   segments?: any[];
   hasMore?: boolean;
@@ -62,12 +63,14 @@ export default function PageContent({
   const [customPrompt, setCustomPrompt] = useState<string>('');
   const isRecording = false;
   const [activeTab, setActiveTab] = useState<MeetingDetailsTab>('transcript');
+  // AIWAH: transcript shown full width; back to the split when the meeting changes.
+  const [transcriptFocused, setTranscriptFocused] = useState(false);
+  useEffect(() => setTranscriptFocused(false), [meeting.id]);
 
   // Ref to store the modal open function from SummaryGeneratorButtonGroup
   const openModelSettingsRef = useRef<(() => void) | null>(null);
   const autoSwitchedSummaryMeetingIdsRef = useRef(new Set<string>());
   const manuallySelectedTabMeetingIdsRef = useRef(new Set<string>());
-  const autoGenerationStartedMeetingIdRef = useRef<string | null>(null);
 
   // Sidebar context
   const { serverAddress } = useSidebar();
@@ -159,41 +162,13 @@ export default function PageContent({
     }
   }, [meeting.id, meetingData.aiSummary, summaryGeneration.summaryStatus]);
 
-  // AIWAH: an Indian-language meeting is re-transcribed by IndicConformer right after it is
-  // saved; wait for that (and reload the transcript) before the summary is written.
-  const routing = useLanguageRouting(meeting.id, () => {
+  // AIWAH: the call is transcribed after it ends (nothing live). When that finishes, load the
+  // transcript and the summary the app has already started writing.
+  const routing = useLanguageRouting(meeting.id, (s) => {
+    if (s.state !== 'done') return;
     void onRefetchTranscripts?.();
+    void onRefetchSummary?.();
   });
-
-  // Auto-generate only after the model configuration has settled.
-  useEffect(() => {
-    if (
-      !shouldAutoGenerate
-      || !routing.ready
-      || summaryGeneration.summaryStatus !== 'idle'
-      || isModelConfigLoading
-      || meetingData.transcripts.length === 0
-      || autoGenerationStartedMeetingIdRef.current === meeting.id
-    ) {
-      return;
-    }
-
-    autoGenerationStartedMeetingIdRef.current = meeting.id;
-    console.log(`🤖 Auto-generating summary with ${modelConfig.provider}/${modelConfig.model}...`);
-    onAutoGenerateComplete?.();
-    void summaryGeneration.handleGenerateSummary('');
-  }, [
-    shouldAutoGenerate,
-    routing.ready,
-    meeting.id,
-    meetingData.transcripts.length,
-    isModelConfigLoading,
-    modelConfig.provider,
-    modelConfig.model,
-    summaryGeneration.handleGenerateSummary,
-    summaryGeneration.summaryStatus,
-    onAutoGenerateComplete,
-  ]);
 
   return (
     <motion.div
@@ -202,22 +177,32 @@ export default function PageContent({
       transition={{ duration: 0.3, ease: 'easeOut' }}
       className="flex flex-col h-screen min-w-0 bg-gray-50"
     >
-      {(routing.busy || routing.state?.state === 'failed') && routing.state?.message && (
-        <div
-          role="status"
-          aria-live="polite"
-          className={`flex items-center gap-2.5 border-b px-5 py-2 text-sm ${
-            routing.busy ? 'border-border bg-accent text-foreground' : 'border-amber-200 bg-amber-50 text-amber-900'
-          }`}
-        >
-          {routing.busy && <Loader size={14} label="Working" />}
-          <span>{routing.state.message}</span>
-          {routing.busy && <span className="text-muted-foreground">The summary will be written when this finishes.</span>}
+      {routing.busy && (
+        <div role="status" aria-live="polite" className="flex items-center gap-4 border-b border-border bg-accent px-5 py-2.5 text-sm text-foreground">
+          <span className="shrink-0">{routing.state?.message || 'Transcribing the call\u2026'}</span>
+          <Progress
+            size="sm"
+            className="max-w-xs flex-1"
+            value={routing.state?.progress ?? null}
+            max={100}
+          />
+          <span className="hidden text-muted-foreground md:inline">The summary is written when it finishes.</span>
+        </div>
+      )}
+      {routing.failed && (
+        <div role="alert" className="flex flex-wrap items-center gap-3 border-b border-amber-200 bg-amber-50 px-5 py-2.5 text-sm text-amber-900">
+          <span className="min-w-0 flex-1">
+            {routing.state?.message || 'The call could not be transcribed.'} The recording is kept.
+          </span>
+          <Button size="sm" variant="outline" onClick={() => void routing.retry()}>
+            Retry
+          </Button>
         </div>
       )}
       <div className="flex flex-1 min-w-0 overflow-hidden">
         <MeetingDetailsSplitView
           activeTab={activeTab}
+          focusTranscript={transcriptFocused}
           onTabChange={(tab) => {
             manuallySelectedTabMeetingIdsRef.current.add(meeting.id);
             setActiveTab(tab);
@@ -241,6 +226,8 @@ export default function PageContent({
               meetingId={meeting.id}
               meetingFolderPath={meeting.folder_path}
               onRefetchTranscripts={onRefetchTranscripts}
+              focused={transcriptFocused}
+              onToggleFocus={() => setTranscriptFocused((focused) => !focused)}
             />
           }
           summary={

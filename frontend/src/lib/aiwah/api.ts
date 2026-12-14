@@ -52,10 +52,17 @@ export interface CalendarEvent {
   organizerEmail: string | null
   selfResponse: string | null
   description: string | null
+  /** All-day event: start/end are UTC midnight of the first day and the day after the last. */
+  allDay?: boolean
+  /** Opens the event in Google Calendar. */
+  htmlLink?: string | null
 }
 
 export const calendar = {
   upcoming: (hoursAhead = 24) => invoke<CalendarEvent[]>("calendar_list_events", { hoursAhead }),
+  /** Timed and all-day events between two instants (up to 100 days). */
+  range: (start: Date, end: Date) =>
+    invoke<CalendarEvent[]>("calendar_list_range", { start: start.toISOString(), end: end.toISOString() }),
 }
 
 // ── Call detection / auto-record settings ─────────────────────────────────────
@@ -68,7 +75,7 @@ export interface AutoRecSettings {
   /** Start recording a Google Meet calendar meeting without asking. Off by default. */
   autoRecordCalendar: boolean
   autoRecordMeet: boolean
-  /** Stop when the call app releases the microphone. */
+  /** Stop as soon as the call ends (its app lets go of the microphone, or its Meet tab is gone). */
   autoStop: boolean
   /** Small "Recording" pill while recording, when Aiwah Minutes is not in front. */
   showRecordingPill: boolean
@@ -85,12 +92,12 @@ export interface AutoRecSettings {
   /** Start at login was switched on once for installs from before 0.8.3. */
   loginStartDefaultApplied: boolean
   gemma4SwitchDone: boolean
-  /** After a meeting, detect English vs an Indian language (needs the Indian languages pack). */
+  /** After a meeting, detect English vs an Indian language (needs the language-detection model). */
   detectLanguage: boolean
-  /** Indian languages this person speaks in meetings, e.g. ["ml", "ta"]. */
+  /** Indian languages this person speaks in meetings, e.g. ["ml", "ta"]. They go to Sarvam. */
   indicLanguages: string[]
-  /** Write Indian-language meetings' transcripts in English (translated with the summary model). */
-  translateToEnglish: boolean
+  /** Write the summary on its own once a call's transcript is ready (follows the auto-summary switch). */
+  autoSummary: boolean
 }
 
 export const autorec = {
@@ -104,13 +111,15 @@ export const autorec = {
 
 // ── Language routing and speakers ─────────────────────────────────────────────
 
-/** What happens to a meeting's transcript right after it is saved. */
+/** After-call transcription of a saved meeting. Nothing is transcribed during the call. */
 export interface RoutingState {
   meetingId: string
-  state: "pending" | "detecting" | "transcribing" | "translating" | "done" | "failed"
+  state: "pending" | "detecting" | "transcribing" | "done" | "failed"
   language: string | null
-  engine: "parakeet" | "indic" | null
+  engine: "cohere" | "sarvam" | "whisper" | "parakeet" | null
   message: string | null
+  /** 0-100 while transcribing. */
+  progress: number | null
 }
 
 export interface TranscriptSpeakers {
@@ -122,21 +131,56 @@ export interface TranscriptSpeakers {
 export const transcriptInfo = {
   routingState: (meetingId: string) => invoke<RoutingState | null>("aiwah_routing_state", { meetingId }),
   language: (meetingId: string) => invoke<[string | null, string | null]>("aiwah_meeting_language", { meetingId }),
+  /** Transcribe the saved audio again after a failure; the summary and HQ sync follow. */
+  retry: (meetingId: string) => invoke<void>("aiwah_retry_transcription", { meetingId }),
   speakers: (meetingId: string) => invoke<TranscriptSpeakers>("aiwah_transcript_speakers", { meetingId }),
 }
 
 /** Event emitted while a saved meeting is routed / re-transcribed. */
 export const ROUTING_EVENT = "aiwah-language-routing"
 
-// ── Indian languages pack (IndicConformer) ────────────────────────────────────
+// ── Indian languages: language-detection model and Sarvam ─────────────────────
 
 export interface IndicPackStatus {
+  /** The language-detection model (Whisper base) is on this device. */
   installed: boolean
   bytesOnDisk: number
-  /** Approximate download size in bytes. */
+  /** Download size in bytes (0 when installed). */
   downloadBytes: number
   downloading: boolean
+  /** This build has Sarvam keys, so Indian-language meetings can be transcribed. */
+  transcriptionReady: boolean
 }
+
+export interface SarvamKeyUsage {
+  /** "Key 1 · …abcd" */
+  label: string
+  monthMinutes: number
+  totalMinutes: number
+  requests: number
+  status: "ok" | "no_credits" | "invalid" | "rate_limited" | null
+  lastUsed: string | null
+  monthCostInr: number
+  totalCostInr: number
+}
+
+export interface SarvamUsage {
+  configured: boolean
+  pricePerMinuteInr: number
+  keys: SarvamKeyUsage[]
+  monthMinutes: number
+  totalMinutes: number
+  monthCostInr: number
+  totalCostInr: number
+}
+
+/** Sarvam has no usage API, so the app counts what it sends. */
+export const sarvam = {
+  usage: () => invoke<SarvamUsage>("aiwah_sarvam_usage"),
+}
+
+/** Mirror the "auto summary" switch (stored in the page) so the app can honour it after a call. */
+export const setAutoSummary = (enabled: boolean) => invoke<void>("aiwah_set_auto_summary", { enabled })
 
 export const INDIC_LANGUAGES: { code: string; name: string }[] = [
   { code: "ml", name: "Malayalam" },
@@ -160,12 +204,35 @@ export const indicPack = {
   remove: () => invoke<IndicPackStatus>("indic_pack_delete"),
 }
 
-/** Progress event while the pack downloads: { downloaded, total } in bytes. */
+/** Progress event while the language-detection model downloads: { downloaded, total } in bytes. */
 export const INDIC_PROGRESS_EVENT = "indic-pack-progress"
+
+export interface DetectedCall {
+  platform: Platform
+  appName: string
+  appId: string
+  /** Meet tab title, or the window title the call was recognised from. */
+  windowTitle: string | null
+  /** "browser tab" | "app window" | "window title" */
+  via: string | null
+  tabsChecked: boolean
+}
+
+export interface BrowserReport {
+  browser: string
+  tabsReadable: boolean
+  windowCount: number
+  tabCount: number
+  meetTab: string | null
+  via: string | null
+}
 
 export interface DetectionReport {
   micUsers: { appId: string; displayName: string }[]
-  detected: { platform: Platform; appName: string; windowTitle: string | null } | null
+  detected: DetectedCall | null
+  /** Every app on the microphone, most likely call first. */
+  calls: DetectedCall[]
+  browsers: BrowserReport[]
   perAppSupported: boolean
 }
 
@@ -301,6 +368,9 @@ export const hq = {
     invoke<HqSettingsView>("hq_save_settings", { settings }),
   testConnection: () => invoke<{ email: string | null; name: string | null }>("hq_test_connection"),
   syncPending: () => invoke<number>("hq_sync_pending"),
+  /** "Combine with teammates' recordings of the same call" (on by default). Off sends every recording as private. */
+  getCombineRecordings: () => invoke<boolean>("hq_get_combine_recordings"),
+  setCombineRecordings: (enabled: boolean) => invoke<boolean>("hq_set_combine_recordings", { enabled }),
 }
 
 // ── System ──────────────────────────────────────────────────────────────────────

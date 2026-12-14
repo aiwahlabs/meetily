@@ -77,7 +77,7 @@ function SwitchRow({
 }: {
   id: string
   label: string
-  description: React.ReactNode
+  description?: React.ReactNode
   checked: boolean
   onChange: (v: boolean) => void
   keywords?: string[]
@@ -126,55 +126,40 @@ export function CallDetectionSection({ api }: { api: AutoRecApi }) {
     }
   }
 
-  let result: string | null = null
-  if (testError) result = testError
-  else if (report) {
-    if (report.detected) {
-      result = `Detected ${platformLabel(report.detected.platform)} in ${report.detected.appName}.`
-    } else if (report.micUsers.length > 0) {
-      result = `Microphone in use by ${report.micUsers.map((u) => u.displayName).join(", ")}.`
-    } else {
-      result = "No other app is using the microphone."
-    }
-    if (!report.perAppSupported) {
-      result += " On macOS Aiwah Minutes can tell the microphone is in use, but not which app."
-    }
-  }
+  const lines = testError ? [testError] : report ? reportLines(report) : []
 
   return (
     <SettingsSection
       id="call-detection"
       title="Call detection"
-      description="How Aiwah Minutes notices calls. Changes save as you make them."
+      description="Saves as you change it. Tell everyone on a call that it is recorded."
     >
       <SwitchRow
         id="ar-prompt"
-        label="Ask me when a call starts"
-        description="Shows a pop-up when Slack, WhatsApp, Zoom, Teams, Meet or another app turns on the microphone."
+        label="Ask when a call starts"
         checked={s.promptOnMic}
         onChange={(v) => patch({ promptOnMic: v })}
         keywords={["microphone", "mic", "prompt", "popup"]}
       />
       <SwitchRow
-        id="ar-notify"
-        label="Remind me 1 minute before calendar meetings"
-        description="Shows a pop-up with a Join and record button for meetings that have a video link."
-        checked={s.notifyCalendar}
-        onChange={(v) => patch({ notifyCalendar: v })}
-        keywords={["calendar", "reminder", "notify"]}
-      />
-      <SwitchRow
         id="ar-meet"
-        label="Record every Google Meet call automatically"
-        description="While you are signed in with your company Google account, a Meet call is recorded and sent to HQ without asking. Meetings with a private-sounding title and apps you excluded are skipped."
+        label="Record Google Meet calls automatically"
+        description="Needs your company Google sign-in."
         checked={s.autoRecordMeet}
         onChange={(v) => patch({ autoRecordMeet: v })}
         keywords={["auto", "meet", "google meet", "record"]}
       />
       <SwitchRow
+        id="ar-notify"
+        label="Remind me 1 minute before meetings"
+        checked={s.notifyCalendar}
+        onChange={(v) => patch({ notifyCalendar: v })}
+        keywords={["calendar", "reminder", "notify"]}
+      />
+      <SwitchRow
         id="ar-auto"
-        label="Record Google Meet calendar meetings automatically"
-        description="Starts without asking. The recording indicator still shows, and you must tell participants the call is recorded."
+        label="Record calendar meetings automatically"
+        description="Google Meet events only."
         checked={s.autoRecordCalendar}
         onChange={(v) => patch({ autoRecordCalendar: v })}
         keywords={["auto", "meet", "calendar"]}
@@ -182,7 +167,7 @@ export function CallDetectionSection({ api }: { api: AutoRecApi }) {
       <SwitchRow
         id="ar-stop"
         label="Stop when the call ends"
-        description="Stops 20 seconds after the call app releases the microphone, or when no one has spoken for a while (2 min after the calendar meeting ends, 5 min in a call, 15 min otherwise). Never while paused."
+        description="Muting does not stop it."
         checked={s.autoStop}
         onChange={(v) => patch({ autoStop: v })}
         keywords={["auto stop", "end"]}
@@ -190,15 +175,13 @@ export function CallDetectionSection({ api }: { api: AutoRecApi }) {
       <SwitchRow
         id="ar-pill"
         label="Show the recording indicator"
-        description="A small box with pause and stop on every screen while recording. Drag it anywhere; it remembers the spot."
         checked={s.showRecordingPill}
         onChange={(v) => patch({ showRecordingPill: v })}
         keywords={["floating", "indicator"]}
       />
       <SwitchRow
         id="ar-login"
-        label="Start Aiwah Minutes when I sign in"
-        description="Opens quietly in the tray so calls are detected without launching it by hand."
+        label="Start when I sign in"
         checked={s.startAtLogin}
         onChange={(v) => patch({ startAtLogin: v })}
         keywords={["startup", "login", "tray", "boot"]}
@@ -206,19 +189,19 @@ export function CallDetectionSection({ api }: { api: AutoRecApi }) {
       <SettingsRow
         label="Test detection"
         description={
-          <span role="status" aria-live="polite">
-            {result ?? "Start a call in another app, then check what Aiwah Minutes sees."}
+          <span role="status" aria-live="polite" className="block space-y-0.5">
+            {lines.length > 0 ? lines.map((l, i) => <span key={i} className="block">{l}</span>) : "Join a call, then test."}
           </span>
         }
         keywords={["detect", "check"]}
+        className="@min-[560px]:items-start"
       >
         <Button size="sm" variant="outline" onClick={test} loading={testing}>
           Test detection
         </Button>
       </SettingsRow>
       <SettingsRow
-        label="Never ask for these apps"
-        description="No pop-up when one of these apps uses the microphone."
+        label="Ignore these apps"
         keywords={["exclude", "ignore", "apps", "block"]}
         className="@min-[560px]:items-start"
       >
@@ -232,6 +215,29 @@ export function CallDetectionSection({ api }: { api: AutoRecApi }) {
       </SettingsRow>
     </SettingsSection>
   )
+}
+
+/** What "Test detection" shows: each app on the microphone and how it was read. */
+function reportLines(r: DetectionReport): string[] {
+  if (r.micUsers.length === 0) return ["No app is using the microphone."]
+  const out: string[] = []
+  const calls = r.calls.length > 0 ? r.calls : r.detected ? [r.detected] : []
+  for (const c of calls) {
+    if (c.platform === "google_meet") {
+      out.push(`Google Meet call${c.windowTitle ? `, tab "${c.windowTitle}"` : ""}${c.via ? ` (found by ${c.via})` : ""}.`)
+    } else {
+      out.push(`${c.appName}${c.windowTitle ? `, "${c.windowTitle}"` : ""}: ${c.platform === "other" ? "not a known call app" : `${platformLabel(c.platform)} call`}.`)
+    }
+  }
+  for (const b of r.browsers) {
+    out.push(
+      b.tabsReadable
+        ? `${b.browser}: ${b.tabCount} tabs read, ${b.meetTab ? `Meet tab "${b.meetTab}"` : "no Meet call tab"}.`
+        : `${b.browser}: tabs could not be read, only window titles are used.`,
+    )
+  }
+  if (!r.perAppSupported) out.push("On macOS only the microphone, not the app, can be seen.")
+  return out
 }
 
 export function PrivacySection({ api }: { api: AutoRecApi }) {

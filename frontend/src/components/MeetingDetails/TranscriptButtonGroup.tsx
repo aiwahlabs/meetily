@@ -1,24 +1,25 @@
 "use client";
 
 import { useState, useCallback } from 'react';
-import { Button } from '@/components/ui-legacy/button';
-import { ButtonGroup } from '@/components/ui-legacy/button-group';
-import { Copy, FolderOpen, RefreshCw } from 'lucide-react';
+import { Copy, FolderOpen, Maximize2, Minimize2, RefreshCw } from 'lucide-react';
 import Analytics from '@/lib/analytics';
 import { RetranscribeDialog } from './RetranscribeDialog';
 import { useConfig } from '@/contexts/ConfigContext';
-import { HqSyncButton } from '@/components/hq/HqSyncButton'; // AIWAH
-
+import { DropdownMenuItem, DropdownMenuSeparator } from '@/components/ui/dropdown-menu';
+import { HqSyncMenuItems, HqSyncStatus, useHqSync } from '@/components/hq/HqSyncButton'; // AIWAH
+import { MoreMenu, PanelHeader, ToolbarButton } from './PanelHeader';
 
 interface TranscriptButtonGroupProps {
   transcriptCount: number;
   onCopyTranscript: () => void;
   onOpenMeetingFolder: () => Promise<void>;
-  meetingId?: string;
+  meetingId: string;
   meetingFolderPath?: string | null;
   onRefetchTranscripts?: () => Promise<void>;
+  /** AIWAH: transcript shown full width (summary hidden). */
+  focused?: boolean;
+  onToggleFocus?: () => void;
 }
-
 
 export function TranscriptButtonGroup({
   transcriptCount,
@@ -27,9 +28,13 @@ export function TranscriptButtonGroup({
   meetingId,
   meetingFolderPath,
   onRefetchTranscripts,
+  focused = false,
+  onToggleFocus,
 }: TranscriptButtonGroupProps) {
   const { betaFeatures } = useConfig();
   const [showRetranscribeDialog, setShowRetranscribeDialog] = useState(false);
+  const hq = useHqSync(meetingId); // AIWAH
+  const canEnhance = betaFeatures.importAndRetranscribe && !!meetingFolderPath;
 
   const handleRetranscribeComplete = useCallback(async () => {
     // Refetch transcripts to show the updated data
@@ -39,58 +44,59 @@ export function TranscriptButtonGroup({
   }, [onRefetchTranscripts]);
 
   return (
-    <div className="flex items-center justify-center w-full gap-2">
-      <ButtonGroup>
-        <Button
-          variant="outline"
-          size="sm"
-          className="px-2 @[22rem]:px-3"
+    <>
+      <PanelHeader title="Transcript">
+        <HqSyncStatus hq={hq} />
+        <ToolbarButton
+          label="Copy transcript"
+          disabled={transcriptCount === 0}
           onClick={() => {
             Analytics.trackButtonClick('copy_transcript', 'meeting_details');
             onCopyTranscript();
           }}
-          disabled={transcriptCount === 0}
-          title={transcriptCount === 0 ? 'No transcript available' : 'Copy Transcript'}
         >
           <Copy />
-          <span className="hidden @[22rem]:inline">Copy</span>
-        </Button>
-
-        <Button
-          size="sm"
-          variant="outline"
-          className="px-2 @[22rem]:px-4"
-          onClick={() => {
-            Analytics.trackButtonClick('open_recording_folder', 'meeting_details');
-            onOpenMeetingFolder();
-          }}
-          title="Open Recording Folder"
-        >
-          <FolderOpen className="@[22rem]:mr-2" size={18} />
-          <span className="hidden @[22rem]:inline">Recording</span>
-        </Button>
-
-        {betaFeatures.importAndRetranscribe && meetingId && meetingFolderPath && (
-          <Button
-            size="sm"
-            variant="outline"
-            className="bg-gradient-to-r from-blue-50 to-purple-50 hover:from-blue-100 hover:to-purple-100 border-blue-200 px-2 @[22rem]:px-4"
+        </ToolbarButton>
+        {onToggleFocus && (
+          <ToolbarButton
+            label={focused ? 'Show summary' : 'Focus transcript'}
+            aria-pressed={focused}
+            className="hidden md:inline-flex"
             onClick={() => {
-              Analytics.trackButtonClick('enhance_transcript', 'meeting_details');
-              setShowRetranscribeDialog(true);
+              Analytics.trackButtonClick(focused ? 'unfocus_transcript' : 'focus_transcript', 'meeting_details');
+              onToggleFocus();
             }}
-            title="Retranscribe to enhance your recorded audio"
           >
-            <RefreshCw className="@[22rem]:mr-2" size={18} />
-            <span className="hidden @[22rem]:inline">Enhance</span>
-          </Button>
+            {focused ? <Minimize2 /> : <Maximize2 />}
+          </ToolbarButton>
         )}
-      </ButtonGroup>
+        <MoreMenu onOpenChange={(open) => { if (open) void hq.loadTargets(); }}>
+          <DropdownMenuItem
+            onSelect={() => {
+              Analytics.trackButtonClick('open_recording_folder', 'meeting_details');
+              void onOpenMeetingFolder();
+            }}
+          >
+            <FolderOpen />
+            Open recording folder
+          </DropdownMenuItem>
+          {canEnhance && (
+            <DropdownMenuItem
+              onSelect={() => {
+                Analytics.trackButtonClick('enhance_transcript', 'meeting_details');
+                setShowRetranscribeDialog(true);
+              }}
+            >
+              <RefreshCw />
+              Enhance transcript
+            </DropdownMenuItem>
+          )}
+          <DropdownMenuSeparator />
+          <HqSyncMenuItems hq={hq} />
+        </MoreMenu>
+      </PanelHeader>
 
-      {/* AIWAH: HQ Workshop sync */}
-      {meetingId && <HqSyncButton meetingId={meetingId} />}
-
-      {betaFeatures.importAndRetranscribe && meetingId && meetingFolderPath && (
+      {canEnhance && meetingFolderPath && (
         <RetranscribeDialog
           open={showRetranscribeDialog}
           onOpenChange={setShowRetranscribeDialog}
@@ -99,6 +105,6 @@ export function TranscriptButtonGroup({
           onComplete={handleRetranscribeComplete}
         />
       )}
-    </div>
+    </>
   );
 }

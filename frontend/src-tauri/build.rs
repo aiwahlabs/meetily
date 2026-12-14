@@ -4,6 +4,13 @@ mod ffmpeg;
 mod onnxruntime;
 
 fn main() {
+    // AIWAH: Sarvam keys are compiled in from the build environment. Only their number is printed.
+    println!("cargo:rerun-if-env-changed=AIWAH_SARVAM_KEYS");
+    let sarvam_keys = std::env::var("AIWAH_SARVAM_KEYS")
+        .map(|v| v.split([',', '\n', '\r', ';']).filter(|k| !k.trim().is_empty()).count())
+        .unwrap_or(0);
+    println!("cargo:warning=Sarvam keys compiled in: {}", sarvam_keys);
+
     // GPU Acceleration Detection and Build Guidance
     detect_and_report_gpu_capabilities();
 

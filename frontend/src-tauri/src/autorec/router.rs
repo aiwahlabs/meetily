@@ -1,13 +1,13 @@
-//! AIWAH: language router. After a recording is saved, decide which on-device engine owns its
-//! transcript:
+//! AIWAH: after-call transcription. Nothing is transcribed during a call; when a recording is
+//! saved this module transcribes the audio and tracks progress for the meeting page:
 //!
-//! - English (and anything not Indian) stays with Parakeet, which already transcribed it live.
-//! - An Indian language (Malayalam, Tamil, Hindi, …) is re-transcribed from the saved audio by
-//!   IndicConformer, replacing the live Parakeet text, before the summary and HQ sync run.
+//! - English and every other non-Indian language: Cohere Transcribe 2.0 nano, on this device.
+//! - Indian languages: Sarvam Saaras online, written in English.
 //!
-//! The language comes from the meeting language picker when it names a language, otherwise from
-//! spoken-language identification on the recording (Whisper LID, restricted to English plus the
-//! Indian languages the user enabled). Nothing here runs during the call.
+//! The language comes from the meeting language picker when it names one, otherwise from
+//! spoken-language identification on several windows of the recording (Whisper base,
+//! restricted to English plus the Indian languages the user enabled).
+//! On failure the audio stays and the meeting page offers Retry.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -17,11 +17,13 @@ use serde::Serialize;
 use sqlx::SqlitePool;
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 
-pub const ENGINE_PARAKEET: &str = "parakeet";
-pub const ENGINE_INDIC: &str = "indic";
+use super::speakers::Window;
 
-/// Where routing stands for a meeting; the meeting page waits for `done` before it
-/// auto-generates the summary, so the summary is written from the final transcript.
+pub const ENGINE_ENGLISH: &str = "cohere";
+pub const ENGINE_SARVAM: &str = crate::speech_models::sarvam::ENGINE;
+
+/// Where after-call transcription stands for a meeting. The meeting page follows it, and
+/// reloads the transcript (and the summary the app starts on its own) when it is `done`.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct RoutingState {
@@ -31,6 +33,14 @@ pub struct RoutingState {
     pub language: Option<String>,
     pub engine: Option<String>,
     pub message: Option<String>,
+    /// 0..=100 while transcribing
+    pub progress: Option<u32>,
+}
+
+impl RoutingState {
+    fn new(meeting_id: &str, state: &str) -> Self {
+        Self { meeting_id: meeting_id.to_string(), state: state.to_string(), language: None, engine: None, message: None, progress: None }
+    }
 }
 
 static STATES: Mutex<Option<HashMap<String, RoutingState>>> = Mutex::new(None);
@@ -51,13 +61,80 @@ pub fn state_of(meeting_id: &str) -> Option<RoutingState> {
     STATES.lock().ok().and_then(|g| g.as_ref().and_then(|m| m.get(meeting_id).cloned()))
 }
 
-/// Called synchronously when a meeting is saved, before any async work, so the meeting page
-/// already sees `pending` when it asks.
+fn is_active(state: &str) -> bool {
+    matches!(state, "pending" | "detecting" | "transcribing")
+}
+
+/// Called synchronously when a meeting is saved (or retried), before any async work, so the
+/// meeting page already sees `pending` when it asks.
 pub fn begin<R: Runtime>(app: &AppHandle<R>, meeting_id: &str) {
-    set_state(
-        app,
-        RoutingState { meeting_id: meeting_id.to_string(), state: "pending".into(), language: None, engine: None, message: None },
-    );
+    let mut st = RoutingState::new(meeting_id, "pending");
+    st.message = Some("Waiting to transcribe the call\u{2026}".into());
+    set_state(app, st);
+}
+
+/// Progress from the transcription job. Ignored unless this meeting is being worked on by the
+/// after-call path (a re-transcribe from the dialog reports through its own events).
+pub fn on_progress<R: Runtime>(app: &AppHandle<R>, meeting_id: &str, stage: &str, percent: u32, message: &str) {
+    let Some(mut st) = state_of(meeting_id).filter(|s| is_active(&s.state)) else { return };
+    match stage {
+        "detecting" => {
+            st.state = "detecting".into();
+            st.message = Some("Detecting the meeting language\u{2026}".into());
+        }
+        "transcribing" => {
+            st.state = "transcribing".into();
+            st.message = Some(message.to_string());
+        }
+        "decoding" | "vad" => {
+            st.state = "transcribing".into();
+            st.message = Some("Preparing the recording\u{2026}".into());
+        }
+        _ => {
+            st.state = "transcribing".into();
+            st.message = Some("Saving the transcript\u{2026}".into());
+        }
+    }
+    st.progress = Some(percent.min(100));
+    set_state(app, st);
+}
+
+// ── Stored status (survives a restart) ────────────────────────────────────────
+
+async fn store_status(pool: &SqlitePool, meeting_id: &str, state: &str, message: Option<&str>) {
+    let _ = sqlx::query(
+        "INSERT OR REPLACE INTO aiwah_transcription_status (meeting_id, state, message, updated_at) VALUES (?, ?, ?, ?)",
+    )
+    .bind(meeting_id)
+    .bind(state)
+    .bind(message)
+    .bind(chrono::Utc::now().to_rfc3339())
+    .execute(pool)
+    .await;
+}
+
+/// The page's view of a meeting: this session's state, else a failure remembered from before.
+pub async fn state_for(pool: &SqlitePool, meeting_id: &str) -> Option<RoutingState> {
+    if let Some(s) = state_of(meeting_id) {
+        return Some(s);
+    }
+    let row: Option<(String, Option<String>)> =
+        sqlx::query_as("SELECT state, message FROM aiwah_transcription_status WHERE meeting_id = ? AND state = 'failed'")
+            .bind(meeting_id)
+            .fetch_optional(pool)
+            .await
+            .unwrap_or(None);
+    row.map(|(_, message)| RoutingState { message, ..RoutingState::new(meeting_id, "failed") })
+}
+
+/// On start: a run cut short by closing the app becomes a failure with a Retry.
+pub async fn recover_interrupted(pool: &SqlitePool) {
+    let _ = sqlx::query(
+        "UPDATE aiwah_transcription_status SET state = 'failed', message = 'Transcription was interrupted. Retry to finish it.'
+         WHERE state = 'running'",
+    )
+    .execute(pool)
+    .await;
 }
 
 /// (language, engine) recorded for a meeting, if routing ran.
@@ -89,7 +166,7 @@ async fn save_language(pool: &SqlitePool, meeting_id: &str, language: &str, engi
 }
 
 /// Base language code of a picker value: "ml-IN" -> "ml"; "auto"/"" -> None.
-fn picker_language(pref: Option<&str>) -> Option<String> {
+pub(crate) fn picker_language(pref: Option<&str>) -> Option<String> {
     let p = pref?.trim().to_ascii_lowercase();
     if p.is_empty() || p.starts_with("auto") {
         return None;
@@ -101,30 +178,27 @@ pub fn is_indic(code: &str) -> bool {
     crate::indic_engine::SUPPORTED.iter().any(|(c, _)| *c == code)
 }
 
-pub fn indic_models_dir<R: Runtime>(app: &AppHandle<R>) -> Option<PathBuf> {
-    app.path().app_data_dir().ok().map(|d| d.join("models").join("indic-conformer"))
-}
-
-pub fn indic_installed<R: Runtime>(app: &AppHandle<R>) -> bool {
-    indic_models_dir(app).map(|d| crate::indic_engine::model::status(&d).installed).unwrap_or(false)
-}
-
 // ── Language-detection model (Whisper base, multilingual) ─────────────────────
 //
-// Part of the Indian languages pack. Stored where the Whisper engine keeps its models
-// (`<app_data>/models/ggml-base.bin`) so the two share one copy. Tiny was rejected: it
-// mislabelled Tamil as Kannada/Malayalam in testing; base got every test clip right.
+// The only model Indian-language support needs on this device. Stored where the Whisper
+// engine keeps its models (`<app_data>/models/ggml-base.bin`) so the two share one copy.
+// Tiny was rejected: it mislabelled Tamil as Kannada/Malayalam in testing; base got every
+// test clip right.
 
 const LID_FILE: &str = "ggml-base.bin";
 const LID_URL: &str =
     "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base.bin";
 const LID_SIZE: u64 = 147_951_465;
 const LID_SHA256: &str = "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe";
-/// Marker in the Indic folder: the pack downloaded the LID model, so removing the pack may delete it.
+/// Marker next to the models: we downloaded the LID model, so removing it is ours to do.
 const LID_OWNED_MARKER: &str = ".lid-model-owned";
 
+fn models_dir<R: Runtime>(app: &AppHandle<R>) -> Option<PathBuf> {
+    app.path().app_data_dir().ok().map(|d| d.join("models"))
+}
+
 fn lid_path<R: Runtime>(app: &AppHandle<R>) -> Option<PathBuf> {
-    app.path().app_data_dir().ok().map(|d| d.join("models").join(LID_FILE))
+    models_dir(app).map(|d| d.join(LID_FILE))
 }
 
 pub struct LidStatus {
@@ -193,83 +267,63 @@ pub async fn download_lid_model<R: Runtime>(
         return Err("The language model download was corrupted. Try again.".into());
     }
     tokio::fs::rename(&part, &path).await.map_err(|e| e.to_string())?;
-    if let Some(dir) = indic_models_dir(app) {
-        let _ = std::fs::create_dir_all(&dir);
+    if let Some(dir) = models_dir(app) {
         let _ = std::fs::write(dir.join(LID_OWNED_MARKER), b"1");
     }
     Ok(())
 }
 
-/// Delete the LID model only if the pack downloaded it (the user may use it for Whisper).
-/// Call before deleting the Indic folder, which holds the marker.
+/// Delete the LID model only if we downloaded it (the user may use it for Whisper).
 pub fn delete_lid_model<R: Runtime>(app: &AppHandle<R>) {
-    let owned = indic_models_dir(app).map(|d| d.join(LID_OWNED_MARKER).exists()).unwrap_or(false);
-    if owned {
+    let marker = models_dir(app).map(|d| d.join(LID_OWNED_MARKER));
+    if marker.as_deref().map(Path::exists).unwrap_or(false) {
         if let Some(p) = lid_path(app) {
             let _ = std::fs::remove_file(p);
         }
-    }
-}
-
-/// What routing decided, before any re-transcription.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Decision {
-    English { detected: bool },
-    Indic { code: String, detected: bool },
-}
-
-/// Pure decision from the picker value and (optionally) detected language probabilities.
-pub fn decide(pref: Option<&str>, detected: Option<Decision>) -> Decision {
-    match picker_language(pref) {
-        Some(code) if is_indic(&code) => Decision::Indic { code, detected: false },
-        Some(_) => Decision::English { detected: false },
-        None => detected.unwrap_or(Decision::English { detected: false }),
-    }
-}
-
-/// Run spoken-language identification on the saved recording.
-async fn detect_language<R: Runtime>(app: &AppHandle<R>, audio: &Path, allowed: Vec<String>) -> Option<Decision> {
-    let lid_model = crate::indic_engine::lid::model_path(app)?;
-    let indic_dir = indic_models_dir(app);
-    let audio = audio.to_path_buf();
-    let result = tokio::task::spawn_blocking(move || -> Result<Decision, String> {
-        let decoded = crate::audio::decoder::decode_audio_file(&audio).map_err(|e| e.to_string())?;
-        let samples = decoded.to_whisper_format();
-        let allowed_refs: Vec<&str> = allowed.iter().map(String::as_str).collect();
-        let route = crate::indic_engine::lid::route_audio(&samples, &lid_model, &allowed_refs)?;
-        Ok(match route {
-            crate::indic_engine::lid::Route::English => Decision::English { detected: true },
-            crate::indic_engine::lid::Route::Indic(code) => {
-                // AIWAH: Whisper base only decides "Indian language"; IndicConformer picks which.
-                let picked = match (&indic_dir, allowed_refs.len() > 1) {
-                    (Some(dir), true) => crate::indic_engine::IndicEngine::load(dir)
-                        .and_then(|e| crate::indic_engine::lid::pick_indic(&e, &samples, &allowed_refs))
-                        .map_err(|e| log::warn!("IndicConformer language check failed: {}", e))
-                        .ok()
-                        .flatten(),
-                    _ => None,
-                };
-                if let Some((better, score)) = &picked {
-                    log::info!("Meeting language: Whisper heard {}, IndicConformer chose {} ({:.3})", code, better, score);
-                }
-                Decision::Indic { code: picked.map(|(c, _)| c).unwrap_or(code), detected: true }
-            }
-        })
-    })
-    .await
-    .ok()?;
-    match result {
-        Ok(d) => Some(d),
-        Err(e) => {
-            log::warn!("Language detection failed, keeping the English transcript: {}", e);
-            None
+        if let Some(m) = marker {
+            let _ = std::fs::remove_file(m);
         }
     }
 }
 
-/// Decide the language of a saved meeting and, for an Indian language, re-transcribe it with
-/// IndicConformer. Never fails the save; on any problem the Parakeet transcript stays.
-pub async fn run<R: Runtime>(app: &AppHandle<R>, pool: &SqlitePool, meeting_id: &str) {
+/// Where the old IndicConformer files lived (deleted by `indic_switch`).
+pub fn old_indic_dir<R: Runtime>(app: &AppHandle<R>) -> Option<PathBuf> {
+    models_dir(app).map(|d| d.join("indic-conformer"))
+}
+
+/// Keep ownership of the LID model when the old Indian-languages folder (which held the
+/// marker) is deleted.
+pub fn carry_lid_marker<R: Runtime>(app: &AppHandle<R>) {
+    let (Some(old), Some(models)) = (old_indic_dir(app), models_dir(app)) else { return };
+    if old.join(LID_OWNED_MARKER).exists() {
+        let _ = std::fs::write(models.join(LID_OWNED_MARKER), b"1");
+    }
+}
+
+// ── The job ───────────────────────────────────────────────────────────────────
+
+/// What a finished transcription decided.
+#[derive(Debug, Clone)]
+pub struct Transcribed {
+    pub language: String,
+    pub engine: String,
+    pub detected: bool,
+    pub note: Option<String>,
+    /// No speech was found; there is nothing to summarize or sync.
+    pub empty: bool,
+}
+
+/// Transcribe a saved meeting's audio and store the lines (replacing any earlier ones).
+/// On failure the state becomes `failed` (with a message and a stored Retry) and the audio is
+/// untouched. Does not mark the meeting `done`: the caller does that with `complete` after the
+/// speaker labels and the summary are in place.
+pub async fn transcribe<R: Runtime>(
+    app: &AppHandle<R>,
+    pool: &SqlitePool,
+    meeting_id: &str,
+    timeline: Vec<Window>,
+) -> Result<Transcribed, String> {
+    store_status(pool, meeting_id, "running", None).await;
     let folder: Option<String> = sqlx::query_as::<_, (Option<String>,)>("SELECT folder_path FROM meetings WHERE id = ?")
         .bind(meeting_id)
         .fetch_optional(pool)
@@ -277,110 +331,78 @@ pub async fn run<R: Runtime>(app: &AppHandle<R>, pool: &SqlitePool, meeting_id: 
         .ok()
         .flatten()
         .and_then(|(f,)| f);
-    let audio = folder.as_deref().and_then(|f| crate::audio::retranscription::find_audio_file(Path::new(f)).ok());
+    let Some(folder) = folder.filter(|f| crate::audio::retranscription::find_audio_file(Path::new(f)).is_ok()) else {
+        return Err(fail(app, pool, meeting_id, "This meeting has no recording to transcribe.".into()).await);
+    };
     let pref = crate::get_language_preference_internal();
-    let installed = indic_installed(app);
-    let settings = super::settings::load_cached(pool).await;
-
-    let mut detected = None;
-    if picker_language(pref.as_deref()).is_none() && installed && settings.detect_language {
-        if let Some(audio) = &audio {
-            set_state(app, RoutingState {
-                meeting_id: meeting_id.into(),
-                state: "detecting".into(),
-                language: None,
-                engine: None,
-                message: Some("Detecting the meeting language…".into()),
-            });
-            let allowed: Vec<String> = settings.indic_languages.iter().filter(|c| is_indic(c)).cloned().collect();
-            detected = detect_language(app, audio, allowed).await;
+    // Language detection and the picker are applied inside the job; "cohere" means "route".
+    let result = crate::audio::retranscription::start_retranscription(
+        app.clone(),
+        meeting_id.to_string(),
+        folder,
+        pref,
+        None,
+        Some(ENGINE_ENGLISH.to_string()),
+        timeline,
+        true,
+    )
+    .await;
+    match result {
+        Ok(r) => {
+            let language = r.language.unwrap_or_else(|| "en".into());
+            let engine = r.engine.unwrap_or_else(|| ENGINE_ENGLISH.into());
+            save_language(pool, meeting_id, &language, &engine, r.detected).await;
+            Ok(Transcribed { language, engine, detected: r.detected, note: r.note, empty: false })
+        }
+        Err(e) if e.to_string() == crate::audio::post_transcribe::NO_SPEECH => {
+            // Nothing was said: an empty transcript, not an error.
+            let _ = sqlx::query("DELETE FROM transcripts WHERE meeting_id = ?").bind(meeting_id).execute(pool).await;
+            save_language(pool, meeting_id, "en", ENGINE_ENGLISH, false).await;
+            Ok(Transcribed {
+                language: "en".into(),
+                engine: ENGINE_ENGLISH.into(),
+                detected: false,
+                note: Some("No speech was detected in this recording.".into()),
+                empty: true,
+            })
+        }
+        Err(e) => {
+            log::warn!("After-call transcription failed: {}", e);
+            Err(fail(app, pool, meeting_id, friendly(&e.to_string())).await)
         }
     }
+}
 
-    match decide(pref.as_deref(), detected) {
-        Decision::English { detected } => {
-            save_language(pool, meeting_id, "en", ENGINE_PARAKEET, detected).await;
-            set_state(app, RoutingState {
-                meeting_id: meeting_id.into(),
-                state: "done".into(),
-                language: Some("en".into()),
-                engine: Some(ENGINE_PARAKEET.into()),
-                message: None,
-            });
-        }
-        Decision::Indic { code, detected } => {
-            let (Some(folder), true) = (folder.clone(), installed) else {
-                // No Indic model on this device: keep the live transcript and let HQ (Sarvam)
-                // transcribe the audio; the HQ sync sees the Indic language and uploads it.
-                save_language(pool, meeting_id, &code, ENGINE_PARAKEET, detected).await;
-                set_state(app, RoutingState {
-                    meeting_id: meeting_id.into(),
-                    state: "done".into(),
-                    language: Some(code),
-                    engine: Some(ENGINE_PARAKEET.into()),
-                    message: Some("Indian languages pack not installed; HQ will transcribe this meeting.".into()),
-                });
-                return;
-            };
-            let name = crate::indic_engine::SUPPORTED.iter().find(|(c, _)| *c == code).map(|(_, n)| *n).unwrap_or("Indian language");
-            set_state(app, RoutingState {
-                meeting_id: meeting_id.into(),
-                state: "transcribing".into(),
-                language: Some(code.clone()),
-                engine: Some(ENGINE_INDIC.into()),
-                message: Some(format!("Transcribing in {}…", name)),
-            });
-            let folder_for_original = folder.clone();
-            let result = crate::audio::retranscription::start_retranscription(
-                app.clone(),
-                meeting_id.to_string(),
-                folder,
-                Some(code.clone()),
-                None,
-                Some(ENGINE_INDIC.to_string()),
-            )
-            .await;
-            match result {
-                Ok(_) => {
-                    save_language(pool, meeting_id, &code, ENGINE_INDIC, detected).await;
-                    let mut message = None;
-                    if settings.translate_to_english {
-                        set_state(app, RoutingState {
-                            meeting_id: meeting_id.into(),
-                            state: "translating".into(),
-                            language: Some(code.clone()),
-                            engine: Some(ENGINE_INDIC.into()),
-                            message: Some(format!("Translating the {} transcript into English…", name)),
-                        });
-                        if let Err(e) =
-                            super::translate::translate_meeting(app, pool, meeting_id, &code, name, Some(folder_for_original.as_str())).await
-                        {
-                            log::warn!("Translating the transcript into English failed, keeping {}: {}", name, e);
-                            message = Some(format!("The transcript is in {}; translating it into English failed: {}", name, e));
-                        }
-                    }
-                    set_state(app, RoutingState {
-                        meeting_id: meeting_id.into(),
-                        state: if message.is_some() { "failed".into() } else { "done".into() },
-                        language: Some(code),
-                        engine: Some(ENGINE_INDIC.into()),
-                        message,
-                    });
-                }
-                Err(e) => {
-                    log::warn!("IndicConformer transcription failed, keeping the live transcript: {}", e);
-                    save_language(pool, meeting_id, &code, ENGINE_PARAKEET, detected).await;
-                    set_state(app, RoutingState {
-                        meeting_id: meeting_id.into(),
-                        state: "failed".into(),
-                        language: Some(code),
-                        engine: Some(ENGINE_PARAKEET.into()),
-                        message: Some(format!("Could not transcribe in {}: {}", name, e)),
-                    });
-                }
-            }
-        }
+fn friendly(e: &str) -> String {
+    if e.contains(crate::speech_models::sarvam::NOT_SET_UP) {
+        crate::speech_models::sarvam::NOT_SET_UP.to_string()
+    } else {
+        e.to_string()
     }
+}
+
+async fn fail<R: Runtime>(app: &AppHandle<R>, pool: &SqlitePool, meeting_id: &str, message: String) -> String {
+    store_status(pool, meeting_id, "failed", Some(&message)).await;
+    let mut st = RoutingState::new(meeting_id, "failed");
+    st.message = Some(message.clone());
+    set_state(app, st);
+    message
+}
+
+/// Mark the meeting's transcript ready (the page reloads it and the summary).
+pub async fn complete<R: Runtime>(app: &AppHandle<R>, pool: &SqlitePool, meeting_id: &str, t: &Transcribed) {
+    store_status(pool, meeting_id, "done", None).await;
+    set_state(
+        app,
+        RoutingState {
+            meeting_id: meeting_id.to_string(),
+            state: "done".into(),
+            language: Some(t.language.clone()),
+            engine: Some(t.engine.clone()),
+            message: t.note.clone(),
+            progress: Some(100),
+        },
+    );
 }
 
 #[cfg(test)]
@@ -388,21 +410,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn picker_language_wins_over_detection() {
-        assert_eq!(decide(Some("ml"), Some(Decision::English { detected: true })), Decision::Indic { code: "ml".into(), detected: false });
-        assert_eq!(decide(Some("en"), Some(Decision::Indic { code: "ta".into(), detected: true })), Decision::English { detected: false });
-        assert_eq!(decide(Some("ml-IN"), None), Decision::Indic { code: "ml".into(), detected: false });
+    fn picker_language_forms() {
+        assert_eq!(picker_language(Some("ml-IN")).as_deref(), Some("ml"));
+        assert_eq!(picker_language(Some("EN")).as_deref(), Some("en"));
+        assert_eq!(picker_language(Some("auto")), None);
+        assert_eq!(picker_language(Some("auto-translate")), None);
+        assert_eq!(picker_language(Some(" ")), None);
+        assert_eq!(picker_language(None), None);
     }
 
     #[test]
-    fn auto_uses_detection_or_english() {
-        assert_eq!(decide(Some("auto"), Some(Decision::Indic { code: "hi".into(), detected: true })), Decision::Indic { code: "hi".into(), detected: true });
-        assert_eq!(decide(None, None), Decision::English { detected: false });
-        assert_eq!(decide(Some("auto-translate"), None), Decision::English { detected: false });
+    fn indian_languages_are_known() {
+        assert!(is_indic("ml") && is_indic("ta") && is_indic("hi"));
+        assert!(!is_indic("en") && !is_indic("de"));
     }
 
     #[test]
-    fn non_indic_picker_language_stays_with_parakeet() {
-        assert_eq!(decide(Some("de"), None), Decision::English { detected: false });
+    fn missing_keys_message_is_plain() {
+        let raw = format!("Something failed: {}", crate::speech_models::sarvam::NOT_SET_UP);
+        assert_eq!(friendly(&raw), "Indian-language transcription isn't set up in this build.");
+        assert_eq!(friendly("disk full"), "disk full");
     }
 }

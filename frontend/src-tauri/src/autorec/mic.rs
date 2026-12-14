@@ -115,7 +115,107 @@ mod win {
         start > 0 && stop == 0
     }
 
+    /// Audio-enhancement and system processes that keep a microphone stream open all the time.
+    const ALWAYS_ON: &[&str] = &[
+        "audiodg.exe",
+        "svchost.exe",
+        "armourycrate.denoiseai.exe",
+        "nvidia broadcast.exe",
+        "nvbroadcast.exe",
+        "krisp.exe",
+    ];
+
+    /// AIWAH: apps with an open microphone stream, from WASAPI capture sessions, plus the
+    /// privacy registry. Windows 11 26H2 stopped updating the registry, so it is only a fallback.
     pub fn active_mic_users() -> Vec<MicUser> {
+        let mut out = from_audio_sessions();
+        for u in from_registry() {
+            if !out.iter().any(|o| o.app_id.eq_ignore_ascii_case(&u.app_id)
+                || (o.exe_name.is_some() && o.exe_name == u.exe_name))
+            {
+                out.push(u);
+            }
+        }
+        out
+    }
+
+    fn from_audio_sessions() -> Vec<MicUser> {
+        let own_pid = std::process::id();
+        let mut out: Vec<MicUser> = Vec::new();
+        for pid in capturing_pids() {
+            if pid == own_pid {
+                continue;
+            }
+            let Some(path) = process_path(pid) else { continue };
+            let file = exe_file_name(&path);
+            if is_self_exe_name(&file) || ALWAYS_ON.contains(&file.as_str()) {
+                continue;
+            }
+            if out.iter().any(|o| o.app_id.eq_ignore_ascii_case(&path)) {
+                continue;
+            }
+            out.push(MicUser { app_id: path, display_name: file.clone(), exe_name: Some(file), packaged: false });
+        }
+        out
+    }
+
+    /// Process ids with an active capture session on any enabled microphone.
+    fn capturing_pids() -> Vec<u32> {
+        use windows::core::Interface;
+        use windows::Win32::Media::Audio::{
+            eCapture, AudioSessionStateActive, IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator,
+            MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
+        };
+        use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED};
+
+        let mut pids = Vec::new();
+        unsafe {
+            // Fine if this thread already joined COM (S_FALSE / a different mode).
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let Ok(enumerator) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
+                return pids;
+            };
+            let Ok(devices) = enumerator.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE) else { return pids };
+            for i in 0..devices.GetCount().unwrap_or(0) {
+                let Ok(device) = devices.Item(i) else { continue };
+                let Ok(manager) = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { continue };
+                let Ok(sessions) = manager.GetSessionEnumerator() else { continue };
+                for j in 0..sessions.GetCount().unwrap_or(0) {
+                    let Ok(control) = sessions.GetSession(j) else { continue };
+                    if control.GetState().ok() != Some(AudioSessionStateActive) {
+                        continue;
+                    }
+                    let Ok(control2) = control.cast::<IAudioSessionControl2>() else { continue };
+                    if let Ok(pid) = control2.GetProcessId() {
+                        if pid != 0 && !pids.contains(&pid) {
+                            pids.push(pid);
+                        }
+                    }
+                }
+            }
+        }
+        pids
+    }
+
+    fn process_path(pid: u32) -> Option<String> {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return None;
+            }
+            let mut buf = [0u16; 1024];
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len);
+            CloseHandle(h);
+            (ok != 0).then(|| String::from_utf16_lossy(&buf[..len as usize]))
+        }
+    }
+
+    fn from_registry() -> Vec<MicUser> {
         let mut out = Vec::new();
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
         let base = match hkcu.open_subkey(BASE) {

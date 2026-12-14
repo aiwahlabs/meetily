@@ -1,17 +1,18 @@
 'use client'
 
-// AIWAH: one-time offer on Home to install the Indian languages pack (IndicConformer).
-// Hidden once installed or dismissed ("Not now" is remembered on this device).
+// AIWAH: one-time offer on Home to install the small language-detection model, which lets the
+// app tell Indian-language meetings (transcribed online by Sarvam, written in English) from
+// English ones. Hidden once installed or dismissed ("Not now" is remembered on this device).
 
 import { useEffect, useState } from 'react'
 import { Languages } from 'lucide-react'
 import { useRouter } from 'next/navigation'
 import { Button } from '@/components/ui/button'
 import { Progress } from '@/components/ui/progress'
-import { useIndicPack } from '@/components/aiwah/settings/IndianLanguagesSection'
+import { DETECTION_MODEL_SIZE, useIndicPack } from '@/components/aiwah/settings/IndianLanguagesSection'
 
 const DISMISS_KEY = 'aiwah.indicPackOffer.dismissed'
-const gb = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)} GB`
+const mb = (bytes: number) => `${Math.round(bytes / 1024 ** 2)} MB`
 
 export function IndicPackCard() {
   const router = useRouter()
@@ -27,7 +28,7 @@ export function IndicPackCard() {
   }, [])
 
   const downloading = !!pack.status?.downloading || !!pack.progress
-  if (!pack.status || pack.status.installed || (dismissed && !downloading)) return null
+  if (!pack.status || pack.status.installed || !pack.status.transcriptionReady || (dismissed && !downloading)) return null
 
   const dismiss = () => {
     try {
@@ -48,12 +49,12 @@ export function IndicPackCard() {
       </span>
       <div className="min-w-0 flex-1">
         <h2 id="indic-offer" className="text-title font-semibold text-foreground">
-          Transcribe Malayalam, Tamil, Hindi and more
+          Meetings in Malayalam, Tamil, Hindi and more
         </h2>
         <p className="mt-1 text-body text-muted-foreground">
-          Add the Indian languages pack to transcribe these meetings on this device. English stays as it is. One
-          download of about {gb(pack.status.downloadBytes || 2.65 * 1024 ** 3)}; without it, HQ transcribes these
-          meetings instead.
+          After the call, these meetings are transcribed online by Sarvam and written in English. To tell them from
+          English meetings on its own, the app needs one small model ({DETECTION_MODEL_SIZE}). You can also choose the
+          language yourself for each meeting.
         </p>
         {downloading ? (
           <div className="mt-3 flex max-w-sm flex-col gap-2">
@@ -62,7 +63,7 @@ export function IndicPackCard() {
               label="Downloading"
               value={pack.progress?.total ? pack.progress.downloaded : null}
               max={pack.progress?.total || 1}
-              formatValue={(v, max) => `${gb(v)} of ${gb(max)}`}
+              formatValue={(v, max) => `${mb(v)} of ${mb(max)}`}
             />
             <div>
               <Button size="sm" variant="ghost" onClick={pack.cancel}>

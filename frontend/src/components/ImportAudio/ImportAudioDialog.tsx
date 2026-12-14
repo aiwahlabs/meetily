@@ -169,7 +169,7 @@ export function ImportAudioDialog({
     const name = selectedModelKey.slice(colonIndex + 1);
     return availableModels.find((m) => m.provider === provider && m.name === name);
   }, [selectedModelKey, availableModels]);
-  const isParakeetModel = selectedModel?.provider === 'parakeet';
+  const isParakeetModel = selectedModel?.provider === 'parakeet' || selectedModel?.provider === 'cohere';
 
   useEffect(() => {
     if (isParakeetModel && selectedLang !== 'auto') {
@@ -369,7 +369,7 @@ export function ImportAudioDialog({
                             <span className="text-sm font-medium">Language</span>
                           </div>
                           <p className="text-xs text-muted-foreground">
-                            Language selection isn't supported for Parakeet. It always uses automatic detection.
+                            Language selection isn't available for this model. It uses automatic detection.
                           </p>
                         </div>
                       )}

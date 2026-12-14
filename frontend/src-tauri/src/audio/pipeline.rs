@@ -1165,6 +1165,8 @@ impl AudioPipeline {
         let mixed_with_gain = mixed_clean;
 
         // STEP 3: Send mixed audio for transcription (VAD + Whisper)
+        // AIWAH: nothing listens during a call (transcription runs afterwards), so skip VAD.
+        if !self.transcription_sender.is_closed() {
         match self.vad_processor.process_audio(&mixed_with_gain) {
             Ok(speech_segments) => {
                 for segment in speech_segments {
@@ -1190,6 +1192,7 @@ impl AudioPipeline {
             }
             Err(error) => self.log_stats.record_vad_failure(VadOperation::Process, &error),
         }
+        }
 
         // STEP 4: Send mixed audio for recording (WAV file)
         if let Some(ref sender) = self.recording_sender_for_mixed {
@@ -1207,6 +1210,9 @@ impl AudioPipeline {
     fn flush_remaining_audio(&mut self) -> Result<()> {
         #[cfg(target_os = "linux")]
         self.mix_ready(true, 0.0);
+        if self.transcription_sender.is_closed() {
+            return Ok(());
+        }
         match self.vad_processor.flush() {
             Ok(final_segments) => {
                 for segment in final_segments {

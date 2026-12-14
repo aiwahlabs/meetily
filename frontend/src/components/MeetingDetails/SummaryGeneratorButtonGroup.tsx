@@ -4,24 +4,24 @@ import { ModelConfig, ModelSettingsModal } from '@/components/ModelSettingsModal
 import {
   Dialog,
   DialogContent,
-  DialogTrigger,
   DialogTitle,
 } from "@/components/ui-legacy/dialog"
 import { VisuallyHidden } from "@/components/ui-legacy/visually-hidden"
-import { Button } from '@/components/ui-legacy/button';
-import { ButtonGroup } from '@/components/ui-legacy/button-group';
+import { Button } from '@/components/ui/button';
+import { Tooltip } from '@/components/ui/tooltip';
 import {
-  DropdownMenu,
-  DropdownMenuContent,
   DropdownMenuItem,
-  DropdownMenuTrigger,
-} from '@/components/ui-legacy/dropdown-menu';
-import { Sparkles, Settings, Loader2, FileText, Check, Square } from 'lucide-react';
+  DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuSeparator,
+} from '@/components/ui/dropdown-menu';
+import { Sparkles, Settings, Square } from 'lucide-react';
 import Analytics from '@/lib/analytics';
 import { useState, useEffect, ReactNode } from 'react';
+import { MoreMenu } from './PanelHeader';
 
 interface SummaryGeneratorButtonGroupProps {
-  languageSlot?: ReactNode;
   modelConfig: ModelConfig;
   setModelConfig: (config: ModelConfig | ((prev: ModelConfig) => ModelConfig)) => void;
   onSaveModelConfig: (config?: ModelConfig) => Promise<void>;
@@ -36,8 +36,11 @@ interface SummaryGeneratorButtonGroupProps {
   hasSummary?: boolean;
   isModelConfigLoading?: boolean;
   onOpenModelSettings?: (openFn: () => void) => void;
+  /** Icon actions shown between Generate and the "more" menu. */
+  children?: ReactNode;
 }
 
+// AIWAH: Generate is the one labelled action; AI model and template live in the "more" menu.
 export function SummaryGeneratorButtonGroup({
   modelConfig,
   setModelConfig,
@@ -53,94 +56,87 @@ export function SummaryGeneratorButtonGroup({
   hasSummary = false,
   isModelConfigLoading = false,
   onOpenModelSettings,
-  languageSlot
+  children,
 }: SummaryGeneratorButtonGroupProps) {
   const [settingsDialogOpen, setSettingsDialogOpen] = useState(false);
 
   // Expose the function to open the modal via callback registration
   useEffect(() => {
     if (onOpenModelSettings) {
-      // Register our open dialog function with the parent by calling the callback
-      // This allows the parent to store a reference to this function
-      const openDialog = () => {
-        console.log('📱 Opening model settings dialog via callback');
-        setSettingsDialogOpen(true);
-      };
-
-      // Call the parent's callback with our open function
-      // Note: This assumes onOpenModelSettings accepts a function parameter
-      // We'll need to adjust the signature
-      onOpenModelSettings(openDialog);
+      onOpenModelSettings(() => setSettingsDialogOpen(true));
     }
   }, [onOpenModelSettings]);
 
   if (!hasTranscripts) {
-    return null;
+    return <>{children}</>;
   }
 
   const isGenerating = summaryStatus === 'processing' || summaryStatus === 'summarizing' || summaryStatus === 'regenerating';
+  const generateLabel = hasSummary ? 'Regenerate summary' : 'Generate summary';
 
   return (
-    <ButtonGroup>
-      {/* Generate Summary or Stop button */}
+    <>
       {isGenerating ? (
-        <Button
-          variant="outline"
-          size="sm"
-          className="bg-gradient-to-r from-red-50 to-orange-50 hover:from-red-100 hover:to-orange-100 border-red-200 px-3 gap-2"
-          onClick={() => {
-            Analytics.trackButtonClick('stop_summary_generation', 'meeting_details');
-            onStopGeneration();
-          }}
-          title="Stop summary generation"
-        >
-          <Square size={18} fill="currentColor" />
-          <span className="hidden @[24rem]:inline">Stop</span>
-        </Button>
-      ) : (
-        <Button
-          variant="outline"
-          size="sm"
-          className="bg-gradient-to-r from-blue-50 to-purple-50 hover:from-blue-100 hover:to-purple-100 border-blue-200 px-3 gap-2"
-          onClick={() => {
-            Analytics.trackButtonClick('generate_summary', 'meeting_details');
-            void onGenerateSummary(customPrompt);
-          }}
-          disabled={isModelConfigLoading}
-          title={
-            isModelConfigLoading
-              ? 'Loading model configuration...'
-              : hasSummary ? 'Regenerate AI Summary' : 'Generate AI Summary'
-          }
-        >
-          {isModelConfigLoading ? (
-            <>
-              <Loader2 className="animate-spin" size={18} />
-              <span className="hidden @[24rem]:inline">Processing...</span>
-            </>
-          ) : (
-            <>
-              <Sparkles size={18} />
-              <span className="hidden @[24rem]:inline">{hasSummary ? 'Regenerate Summary' : 'Generate Summary'}</span>
-            </>
-          )}
-        </Button>
-      )}
-
-      {languageSlot}
-
-      {/* Settings button */}
-      <Dialog open={settingsDialogOpen} onOpenChange={setSettingsDialogOpen}>
-        <DialogTrigger asChild>
+        <Tooltip label="Stop summary generation">
           <Button
             variant="outline"
             size="sm"
-            title="Summary Settings"
+            onClick={() => {
+              Analytics.trackButtonClick('stop_summary_generation', 'meeting_details');
+              onStopGeneration();
+            }}
           >
-            <Settings />
-            <span className="hidden @[40rem]:inline">AI Model</span>
+            <Square size={14} fill="currentColor" />
+            <span className="sr-only @[24rem]:not-sr-only">Stop</span>
           </Button>
-        </DialogTrigger>
+        </Tooltip>
+      ) : (
+        <Tooltip label={isModelConfigLoading ? 'Loading model configuration…' : generateLabel}>
+          <Button
+            variant={hasSummary ? 'outline' : 'primary'}
+            size="sm"
+            loading={isModelConfigLoading}
+            onClick={() => {
+              Analytics.trackButtonClick('generate_summary', 'meeting_details');
+              void onGenerateSummary(customPrompt);
+            }}
+            disabled={isModelConfigLoading}
+          >
+            {!isModelConfigLoading && <Sparkles />}
+            <span className="sr-only @[24rem]:not-sr-only">{generateLabel}</span>
+          </Button>
+        </Tooltip>
+      )}
+
+      {children}
+
+      <MoreMenu>
+        <DropdownMenuItem onSelect={() => setSettingsDialogOpen(true)}>
+          <Settings />
+          AI model
+        </DropdownMenuItem>
+        {availableTemplates.length > 0 && (
+          <>
+            <DropdownMenuSeparator />
+            <DropdownMenuLabel>Summary template</DropdownMenuLabel>
+            <DropdownMenuRadioGroup
+              value={selectedTemplate}
+              onValueChange={(id) => {
+                const template = availableTemplates.find((t) => t.id === id);
+                if (template) onTemplateSelect(template.id, template.name);
+              }}
+            >
+              {availableTemplates.map((template) => (
+                <DropdownMenuRadioItem key={template.id} value={template.id} title={template.description}>
+                  {template.name}
+                </DropdownMenuRadioItem>
+              ))}
+            </DropdownMenuRadioGroup>
+          </>
+        )}
+      </MoreMenu>
+
+      <Dialog open={settingsDialogOpen} onOpenChange={setSettingsDialogOpen}>
         <DialogContent
           aria-describedby={undefined}
         >
@@ -159,38 +155,6 @@ export function SummaryGeneratorButtonGroup({
           />
         </DialogContent>
       </Dialog>
-
-      {/* Template selector dropdown */}
-      {availableTemplates.length > 0 && (
-        <DropdownMenu>
-          <DropdownMenuTrigger asChild>
-            <Button
-              variant="outline"
-              size="sm"
-              title="Select summary template"
-            >
-              <FileText />
-              <span className="hidden @[40rem]:inline">Template</span>
-            </Button>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="end">
-            {availableTemplates.map((template) => (
-              <DropdownMenuItem
-                key={template.id}
-                onClick={() => onTemplateSelect(template.id, template.name)}
-                title={template.description}
-                className="flex items-center justify-between gap-2"
-              >
-                <span>{template.name}</span>
-                {selectedTemplate === template.id && (
-                  <Check className="h-4 w-4 text-green-600" />
-                )}
-              </DropdownMenuItem>
-            ))}
-
-          </DropdownMenuContent>
-        </DropdownMenu>
-      )}
-    </ButtonGroup>
+    </>
   );
 }

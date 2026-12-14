@@ -3,19 +3,11 @@ use crate::database::repositories::{
     summary::SummaryProcessesRepository, transcript_chunk::TranscriptChunksRepository,
 };
 use crate::state::AppState;
-use crate::summary::metadata::{
-    read_detected_summary_language_from_metadata, read_summary_language_from_metadata,
-    write_detected_summary_language_to_metadata, write_summary_language_to_metadata,
-};
-use crate::summary::language_detection::{
-    detect_summary_language, SummaryLanguageDetection,
-};
 use crate::summary::processor::{clean_llm_markdown_detailed, contains_reasoning_marker};
 use crate::summary::service::SummaryService;
 use log::{error as log_error, info as log_info, warn as log_warn};
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
 use tauri::{AppHandle, Runtime};
 
@@ -51,41 +43,6 @@ pub struct SummaryResponse {
 pub struct ProcessTranscriptResponse {
     pub message: String,
     pub process_id: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum SummaryLanguageStorage {
-    Metadata,
-    LocalFallback,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct MeetingSummaryLanguagePreference {
-    pub language: Option<String>,
-    pub storage: SummaryLanguageStorage,
-}
-
-impl MeetingSummaryLanguagePreference {
-    fn metadata(language: Option<String>) -> Self {
-        Self {
-            language,
-            storage: SummaryLanguageStorage::Metadata,
-        }
-    }
-
-    fn local_fallback() -> Self {
-        Self {
-            language: None,
-            storage: SummaryLanguageStorage::LocalFallback,
-        }
-    }
-}
-
-enum MeetingFolderResolution {
-    Folder(PathBuf),
-    NoFolder,
 }
 
 /// Saves a meeting summary (Native SQLx implementation)
@@ -128,122 +85,6 @@ pub async fn api_save_meeting_summary<R: Runtime>(
             Err(e.to_string())
         }
     }
-}
-
-/// Gets the per-meeting summary language override from metadata.json.
-#[tauri::command]
-pub async fn api_get_meeting_summary_language<R: Runtime>(
-    _app: AppHandle<R>,
-    state: tauri::State<'_, AppState>,
-    meeting_id: String,
-) -> Result<MeetingSummaryLanguagePreference, String> {
-    log_info!(
-        "api_get_meeting_summary_language called for meeting_id: {}",
-        meeting_id
-    );
-
-    match resolve_meeting_folder(state.db_manager.pool(), &meeting_id).await? {
-        MeetingFolderResolution::Folder(folder) => read_summary_language_from_metadata(&folder)
-            .map(MeetingSummaryLanguagePreference::metadata)
-            .map_err(|e| e.to_string()),
-        MeetingFolderResolution::NoFolder => Ok(MeetingSummaryLanguagePreference::local_fallback()),
-    }
-}
-
-/// Saves or clears the per-meeting summary language override in metadata.json.
-#[tauri::command]
-pub async fn api_save_meeting_summary_language<R: Runtime>(
-    _app: AppHandle<R>,
-    state: tauri::State<'_, AppState>,
-    meeting_id: String,
-    summary_language: Option<String>,
-) -> Result<MeetingSummaryLanguagePreference, String> {
-    log_info!(
-        "api_save_meeting_summary_language called for meeting_id: {}, language: {:?}",
-        meeting_id,
-        summary_language
-    );
-
-    match resolve_meeting_folder(state.db_manager.pool(), &meeting_id).await? {
-        MeetingFolderResolution::Folder(folder) => {
-            write_summary_language_to_metadata(&folder, summary_language.as_deref())
-                .map_err(|e| e.to_string())?;
-            read_summary_language_from_metadata(&folder)
-                .map(MeetingSummaryLanguagePreference::metadata)
-                .map_err(|e| e.to_string())
-        }
-        MeetingFolderResolution::NoFolder => Ok(MeetingSummaryLanguagePreference::local_fallback()),
-    }
-}
-
-/// Gets the cached Auto-detected summary language from metadata.json.
-#[tauri::command]
-pub async fn api_get_meeting_detected_summary_language<R: Runtime>(
-    _app: AppHandle<R>,
-    state: tauri::State<'_, AppState>,
-    meeting_id: String,
-) -> Result<MeetingSummaryLanguagePreference, String> {
-    log_info!(
-        "api_get_meeting_detected_summary_language called for meeting_id: {}",
-        meeting_id
-    );
-
-    match resolve_meeting_folder(state.db_manager.pool(), &meeting_id).await? {
-        MeetingFolderResolution::Folder(folder) => read_detected_summary_language_from_metadata(&folder)
-            .map(MeetingSummaryLanguagePreference::metadata)
-            .map_err(|e| e.to_string()),
-        MeetingFolderResolution::NoFolder => Ok(MeetingSummaryLanguagePreference::local_fallback()),
-    }
-}
-
-/// Saves or clears the cached Auto-detected summary language in metadata.json.
-#[tauri::command]
-pub async fn api_save_meeting_detected_summary_language<R: Runtime>(
-    _app: AppHandle<R>,
-    state: tauri::State<'_, AppState>,
-    meeting_id: String,
-    detected_summary_language: Option<String>,
-) -> Result<MeetingSummaryLanguagePreference, String> {
-    log_info!(
-        "api_save_meeting_detected_summary_language called for meeting_id: {}, language: {:?}",
-        meeting_id,
-        detected_summary_language
-    );
-
-    match resolve_meeting_folder(state.db_manager.pool(), &meeting_id).await? {
-        MeetingFolderResolution::Folder(folder) => {
-            write_detected_summary_language_to_metadata(&folder, detected_summary_language.as_deref())
-                .map_err(|e| e.to_string())?;
-            read_detected_summary_language_from_metadata(&folder)
-                .map(MeetingSummaryLanguagePreference::metadata)
-                .map_err(|e| e.to_string())
-        }
-        MeetingFolderResolution::NoFolder => Ok(MeetingSummaryLanguagePreference::local_fallback()),
-    }
-}
-
-/// Detects the dominant supported summary language from transcript segments.
-#[tauri::command]
-pub async fn api_detect_transcript_summary_language(
-    transcript_texts: Vec<String>,
-) -> Result<SummaryLanguageDetection, String> {
-    Ok(detect_summary_language(&transcript_texts))
-}
-
-async fn resolve_meeting_folder(
-    pool: &sqlx::SqlitePool,
-    meeting_id: &str,
-) -> Result<MeetingFolderResolution, String> {
-    let meeting = MeetingsRepository::get_meeting_metadata(pool, meeting_id)
-        .await
-        .map_err(|e| format!("Failed to load meeting metadata: {}", e))?
-        .ok_or_else(|| format!("Meeting not found: {}", meeting_id))?;
-
-    let Some(folder_path) = meeting.folder_path.filter(|p| !p.trim().is_empty()) else {
-        return Ok(MeetingFolderResolution::NoFolder);
-    };
-
-    Ok(MeetingFolderResolution::Folder(PathBuf::from(folder_path)))
 }
 
 fn blocknote_has_visible_text(value: &serde_json::Value) -> bool {
@@ -470,7 +311,6 @@ pub async fn api_process_transcript<R: Runtime>(
     _overlap: Option<i32>,
     custom_prompt: Option<String>,
     template_id: Option<String>,
-    summary_language: Option<String>,
     _auth_token: Option<String>,
 ) -> Result<ProcessTranscriptResponse, String> {
     use uuid::Uuid;
@@ -491,12 +331,6 @@ pub async fn api_process_transcript<R: Runtime>(
     };
     let final_prompt = custom_prompt.unwrap_or_else(|| "".to_string());
     let final_template_id = template_id.unwrap_or_else(|| "daily_standup".to_string());
-
-    // Normalise empty / whitespace-only to None so "" and null behave identically
-    let summary_language = summary_language.and_then(|s| {
-        let t = s.trim();
-        if t.is_empty() { None } else { Some(t.to_string()) }
-    });
 
     // ponytail: summary starts are rare; use per-meeting locks only if start contention is measured.
     let _start_guard = SUMMARY_START_LOCK.lock().await;
@@ -544,7 +378,6 @@ pub async fn api_process_transcript<R: Runtime>(
             model_name,
             final_prompt,
             final_template_id,
-            summary_language,
         )
         .await;
     });
@@ -606,6 +439,78 @@ pub async fn api_cancel_summary<R: Runtime>(
         },
         "meeting_id": meeting_id,
     }))
+}
+
+/// AIWAH: write a call's summary on the app's own once its transcript is ready, so it happens
+/// even when the meeting page is never opened. Uses the saved summary model and the default
+/// template, with the same steps as `api_process_transcript`; failures are stored on the
+/// summary like any other and shown on the meeting page.
+pub async fn start_auto_summary<R: Runtime>(
+    app: AppHandle<R>,
+    pool: &sqlx::SqlitePool,
+    meeting_id: &str,
+) -> Result<(), String> {
+    use crate::database::repositories::setting::SettingsRepository;
+    let cfg = SettingsRepository::get_model_config(pool)
+        .await
+        .map_err(|e| format!("Could not read the summary model: {}", e))?
+        .filter(|c| !c.provider.is_empty() && !c.model.is_empty())
+        .ok_or_else(|| "No summary model is set up".to_string())?;
+    let rows: Vec<(String, Option<f64>)> = sqlx::query_as(
+        "SELECT transcript, audio_start_time FROM transcripts WHERE meeting_id = ?
+         ORDER BY COALESCE(audio_start_time, 0), timestamp",
+    )
+    .bind(meeting_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| format!("Could not read the transcript: {}", e))?;
+    let rows: Vec<&(String, Option<f64>)> = rows.iter().filter(|(t, _)| !t.trim().is_empty()).collect();
+    if rows.is_empty() {
+        return Err("The meeting has no transcript to summarize".to_string());
+    }
+    let stamped = rows
+        .iter()
+        .map(|(text, start)| {
+            let secs = start.unwrap_or(0.0).max(0.0) as u64;
+            format!("[{:02}:{:02}] {}", secs / 60, secs % 60, text.trim())
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let text = match crate::autorec::speakers::labelled_transcript(pool, meeting_id).await {
+        Some(labelled) if !labelled.trim().is_empty() => labelled,
+        _ => stamped,
+    };
+
+    let _start_guard = SUMMARY_START_LOCK.lock().await;
+    let started_at = next_summary_start(Utc::now());
+    SummaryProcessesRepository::create_or_reset_process(pool, meeting_id, started_at)
+        .await
+        .map_err(|e| format!("Failed to initialize process: {}", e))?;
+    if let Err(error) =
+        TranscriptChunksRepository::save_transcript_data(pool, meeting_id, &text, &cfg.provider, &cfg.model, 40000, 1000).await
+    {
+        let message = format!("Failed to save transcript data: {}", error);
+        let _ = SummaryProcessesRepository::update_process_failed(pool, meeting_id, started_at, &message).await;
+        return Err(message);
+    }
+    let token = SummaryService::register_cancellation_token(meeting_id, started_at);
+    let (pool, m_id) = (pool.clone(), meeting_id.to_string());
+    tauri::async_runtime::spawn(async move {
+        SummaryService::process_transcript_background(
+            app,
+            pool,
+            m_id,
+            started_at,
+            token,
+            text,
+            cfg.provider,
+            cfg.model,
+            String::new(),
+            "standard_meeting".to_string(),
+        )
+        .await;
+    });
+    Ok(())
 }
 
 #[cfg(test)]

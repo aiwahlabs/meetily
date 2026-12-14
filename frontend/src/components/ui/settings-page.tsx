@@ -80,24 +80,54 @@ export function SettingsPage({
   const [empty, setEmpty] = React.useState(false);
   const searchId = React.useId();
 
+  // AIWAH: highlight the section at the top of whatever scrolls (a wrapper or the window), and
+  // check again when sections finish loading and move the others.
+  const picked = React.useRef<string | null>(null);
   React.useEffect(() => {
     const root = body.current;
-    if (!root || typeof IntersectionObserver === "undefined") return;
-    const io = new IntersectionObserver(
-      (entries) => {
-        const top = entries
-          .filter((e) => e.isIntersecting)
-          .sort(
-            (a, b) => a.boundingClientRect.top - b.boundingClientRect.top,
-          )[0];
-        if (top) setActive(top.target.id.replace(/^settings-/, ""));
-      },
-      { rootMargin: "0px 0px -60% 0px" },
-    );
-    root
-      .querySelectorAll("[data-settings-section]")
-      .forEach((el) => io.observe(el));
-    return () => io.disconnect();
+    if (!root) return;
+    let box: HTMLElement | null = root.parentElement;
+    while (box && !/(auto|scroll)/.test(getComputedStyle(box).overflowY)) box = box.parentElement;
+    const target: HTMLElement | Window = box ?? window;
+    const sync = () => {
+      const secs = Array.from(root.querySelectorAll<HTMLElement>("[data-settings-section]")).filter(
+        (n) => n.offsetParent !== null,
+      );
+      if (!secs.length) return;
+      const top = box ? box.getBoundingClientRect().top : 0;
+      const height = box ? box.clientHeight : window.innerHeight;
+      const scrolled = box ? box.scrollTop : window.scrollY;
+      const end = box
+        ? box.scrollTop + box.clientHeight >= box.scrollHeight - 4
+        : window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 4;
+      let id = secs[0].id;
+      for (const n of secs) if (n.getBoundingClientRect().top <= top + height * 0.4) id = n.id;
+      // At the bottom the last sections cannot reach the top: keep the one clicked, else the last.
+      if (end && scrolled > 0) {
+        const p = picked.current && secs.find((n) => n.id === `settings-${picked.current}`);
+        id = p ? p.id : secs[secs.length - 1].id;
+      }
+      setActive(id.replace(/^settings-/, ""));
+    };
+    const forget = () => {
+      picked.current = null;
+    };
+    sync();
+    target.addEventListener("scroll", sync, { passive: true });
+    target.addEventListener("wheel", forget, { passive: true });
+    target.addEventListener("touchmove", forget, { passive: true });
+    window.addEventListener("keydown", forget);
+    window.addEventListener("resize", sync);
+    const ro = new ResizeObserver(sync);
+    ro.observe(root);
+    return () => {
+      target.removeEventListener("scroll", sync);
+      target.removeEventListener("wheel", forget);
+      target.removeEventListener("touchmove", forget);
+      window.removeEventListener("keydown", forget);
+      window.removeEventListener("resize", sync);
+      ro.disconnect();
+    };
   }, [sections.length]);
 
   React.useEffect(() => {
@@ -143,6 +173,7 @@ export function SettingsPage({
   };
 
   const jump = (id: string) => {
+    picked.current = id;
     setActive(id);
     document
       .getElementById(`settings-${id}`)

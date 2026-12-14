@@ -12,7 +12,7 @@ import { toast } from 'sonner';
 import { getSummaryModelSizeLabel, getSummaryModelSizeMb } from '@/lib/onboarding-summary-model';
 import type { ParakeetDownloadProgressEvent } from '@/lib/parakeet';
 
-const PARAKEET_MODEL = 'parakeet-tdt-0.6b-v3-int8';
+const COHERE_MODEL = 'cohere-transcribe-2.0-nano-int8';
 
 type DownloadStatus = 'waiting' | 'downloading' | 'completed' | 'cancelled' | 'error';
 
@@ -43,7 +43,7 @@ export function DownloadProgressStep() {
     status: parakeetDownloaded ? 'completed' : 'waiting',
     progress: parakeetDownloaded ? 100 : 0,
     downloadedMb: 0,
-    totalMb: 670,
+    totalMb: 650,
     speedMbps: 0,
   });
 
@@ -68,7 +68,7 @@ export function DownloadProgressStep() {
       return;
     }
 
-    console.log('[DownloadProgressStep] Retrying Parakeet download');
+    console.log('[DownloadProgressStep] Retrying Cohere download');
     retryingRef.current = true;
 
     // Reset error state
@@ -82,7 +82,7 @@ export function DownloadProgressStep() {
     }));
 
     try {
-      await invoke('parakeet_retry_download', { modelName: PARAKEET_MODEL });
+      await invoke('cohere_download_model');
       // Progress events will update state
     } catch (error) {
       console.error('[DownloadProgressStep] Retry failed:', error);
@@ -165,7 +165,7 @@ export function DownloadProgressStep() {
       includeParakeet: true,
       includeSummary: false,
     }).catch((error) => {
-      console.error('Failed to start Parakeet download:', error);
+      console.error('Failed to start Cohere download:', error);
       if (!parakeetDownloaded) {
         setParakeetState((prev) => ({ ...prev, status: 'error', error: String(error) }));
       }
@@ -182,13 +182,13 @@ export function DownloadProgressStep() {
     startSummaryDownload();
   }, [selectedSummaryModel, accountOk]);
 
-  // Listen to Parakeet download progress
+  // Listen to Cohere download progress
   useEffect(() => {
     const unlistenProgress = listen<ParakeetDownloadProgressEvent>(
-      'parakeet-model-download-progress',
+      'cohere-model-download-progress',
       (event) => {
         const { modelName, progress, downloaded_mb, total_mb, speed_mbps, status } = event.payload;
-        if (modelName !== PARAKEET_MODEL) return;
+        if (modelName !== COHERE_MODEL) return;
 
         if (status === 'cancelled') {
           setParakeetState((prev) => ({
@@ -218,9 +218,9 @@ export function DownloadProgressStep() {
     );
 
     const unlistenComplete = listen<{ modelName: string }>(
-      'parakeet-model-download-complete',
+      'cohere-model-download-complete',
       (event) => {
-        if (event.payload.modelName === PARAKEET_MODEL) {
+        if (event.payload.modelName === COHERE_MODEL) {
           setParakeetState((prev) => ({ ...prev, status: 'completed', progress: 100 }));
           setParakeetDownloaded(true);
         }
@@ -228,9 +228,9 @@ export function DownloadProgressStep() {
     );
 
     const unlistenError = listen<{ modelName: string; error: string }>(
-      'parakeet-model-download-error',
+      'cohere-model-download-error',
       (event) => {
-        if (event.payload.modelName === PARAKEET_MODEL) {
+        if (event.payload.modelName === COHERE_MODEL) {
           setParakeetState((prev) => ({
             ...prev,
             status: 'error',
@@ -328,8 +328,8 @@ export function DownloadProgressStep() {
   const handleContinue = async () => {
     // Verify actual model availability (catches state drift)
     try {
-      await invoke('parakeet_init');
-      const actuallyAvailable = await invoke<boolean>('parakeet_has_available_models');
+      await invoke('cohere_init');
+      const actuallyAvailable = await invoke<boolean>('cohere_has_available_models');
 
       if (actuallyAvailable && !parakeetDownloaded) {
         console.log('[DownloadProgressStep] Model available but state not updated');
@@ -440,7 +440,7 @@ export function DownloadProgressStep() {
   return (
     <OnboardingContainer
       title="Download the models"
-      description="About 700 MB for transcription, plus a summary model. You can keep using your computer."
+      description="About 650 MB for transcription, plus a summary model. You can keep using your computer."
       onBack={goPrevious}
       onNext={handleContinue}
       nextDisabled={!parakeetDownloaded}

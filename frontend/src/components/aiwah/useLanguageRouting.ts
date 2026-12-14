@@ -1,14 +1,15 @@
 'use client'
 
-// AIWAH: follow the language routing of a just-saved meeting. While the recording is being
-// checked for an Indian language (and re-transcribed by IndicConformer), the meeting page
-// waits before it writes the summary, then reloads the transcript.
+// AIWAH: follow the after-call transcription of a saved meeting. Nothing is transcribed during
+// the call; the app transcribes the audio afterwards (Cohere on this device, or Sarvam for
+// Indian languages), writes the summary and syncs to HQ on its own. The meeting page shows the
+// progress, reloads the transcript and summary when it finishes, and offers Retry on failure.
 
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { listen } from '@tauri-apps/api/event'
 import { ROUTING_EVENT, transcriptInfo, type RoutingState } from '@/lib/aiwah/api'
 
-const BUSY = new Set(['pending', 'detecting', 'transcribing', 'translating'])
+const BUSY = new Set(['pending', 'detecting', 'transcribing'])
 
 export function useLanguageRouting(meetingId: string | undefined, onFinished?: (s: RoutingState) => void) {
   const [state, setState] = useState<RoutingState | null>(null)
@@ -53,6 +54,11 @@ export function useLanguageRouting(meetingId: string | undefined, onFinished?: (
     }
   }, [meetingId])
 
+  const retry = useCallback(async () => {
+    if (!meetingId) return
+    await transcriptInfo.retry(meetingId)
+  }, [meetingId])
+
   const busy = !!state && BUSY.has(state.state)
-  return { state, busy, ready: checked && !busy }
+  return { state, busy, failed: state?.state === 'failed', ready: checked && !busy, retry }
 }

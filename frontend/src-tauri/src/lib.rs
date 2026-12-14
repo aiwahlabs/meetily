@@ -54,6 +54,7 @@ pub mod autorec; // AIWAH: call detection, calendar, auto-record
 pub mod openrouter;
 pub mod parakeet_engine;
 pub mod indic_engine;
+pub mod speech_models;
 pub mod state;
 pub mod summary;
 pub mod tray;
@@ -840,6 +841,7 @@ pub fn run() {
             audio::recording_commands::get_recording_meeting_name,
             // Playback device detection (Bluetooth warning)
             audio::recording_commands::get_active_audio_output,
+            audio::recording_commands::get_recording_devices,
             // Audio recovery commands (for transcript recovery feature)
             audio::incremental_saver::recover_audio_from_checkpoints,
             audio::incremental_saver::cleanup_checkpoints,
@@ -894,7 +896,15 @@ pub fn run() {
             autorec::commands::autorec_record_event,
             autorec::commands::aiwah_routing_state,
             autorec::commands::aiwah_meeting_language,
+            autorec::commands::aiwah_retry_transcription,
+            autorec::commands::aiwah_set_auto_summary,
+            autorec::commands::aiwah_sarvam_usage,
             autorec::commands::indic_pack_status,
+            speech_models::commands::cohere_init,
+            speech_models::commands::cohere_has_available_models,
+            speech_models::commands::cohere_get_available_models,
+            speech_models::commands::cohere_download_model,
+            speech_models::commands::cohere_cancel_download,
             autorec::commands::indic_pack_download,
             autorec::commands::indic_pack_cancel,
             autorec::commands::indic_pack_delete,
@@ -906,7 +916,12 @@ pub fn run() {
             autorec::calendar::commands::calendar_connect,
             autorec::calendar::commands::calendar_disconnect,
             autorec::calendar::commands::calendar_list_events,
+            autorec::calendar::commands::calendar_list_range,
             hq::commands::hq_get_sync_status,
+            hq::commands::hq_get_combine_recordings,
+            hq::commands::hq_set_combine_recordings,
+            hq::commands::hq_set_meeting_private,
+            hq::commands::hq_get_call_state,
             hq::commands::hq_sync_meeting,
             hq::commands::hq_sync_pending,
             api::open_meeting_folder,
@@ -921,11 +936,6 @@ pub fn run() {
             summary::commands::api_process_transcript,
             summary::commands::api_get_summary,
             summary::commands::api_save_meeting_summary,
-            summary::commands::api_get_meeting_summary_language,
-            summary::commands::api_save_meeting_summary_language,
-            summary::commands::api_get_meeting_detected_summary_language,
-            summary::commands::api_save_meeting_detected_summary_language,
-            summary::commands::api_detect_transcript_summary_language,
             summary::commands::api_cancel_summary,
             // Template commands
             summary::template_commands::api_list_templates,

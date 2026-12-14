@@ -102,6 +102,33 @@ pub fn levels_summary(timeline: &[Window]) -> String {
     )
 }
 
+/// AIWAH: share (0..1) of the recording with speech on the microphone and on the call audio,
+/// from the loudness timeline (same activity levels as the silence clock). `None` without a timeline.
+pub fn active_pct(timeline: &[Window]) -> Option<(f64, f64)> {
+    let total: f64 = timeline.iter().map(|w| w.len as f64).sum();
+    if timeline.is_empty() || total <= 0.0 {
+        return None;
+    }
+    let share = |f: &dyn Fn(&Window) -> bool| timeline.iter().filter(|w| f(w)).map(|w| w.len as f64).sum::<f64>() / total;
+    Some((share(&|w| w.mic >= MIC_ACTIVITY_RMS), share(&|w| w.sys >= SILENCE_RMS)))
+}
+
+/// AIWAH: the same from labelled transcript lines: each side's summed line durations divided by
+/// the recording length (seconds). `None` when no line has a side or the length is unknown.
+pub fn lines_active_pct(lines: &[Line], recording_secs: f64) -> Option<(f64, f64)> {
+    if recording_secs <= 0.0 || lines.iter().all(|l| l.side.is_none()) {
+        return None;
+    }
+    let sum = |side: Side| -> f64 {
+        lines
+            .iter()
+            .filter(|l| l.side == Some(side))
+            .filter_map(|l| Some((l.end? - l.start?).max(0.0)))
+            .sum::<f64>()
+    };
+    Some(((sum(Side::Me) / recording_secs).clamp(0.0, 1.0), (sum(Side::Them) / recording_secs).clamp(0.0, 1.0)))
+}
+
 /// Hand over the timeline of the recording that just ended.
 pub fn take() -> Vec<Window> {
     TIMELINE.lock().map(|mut t| std::mem::take(&mut *t)).unwrap_or_default()
@@ -142,7 +169,10 @@ pub fn attribute(timeline: &[Window], start: f64, end: f64) -> Option<Side> {
     if n == 0 {
         return None;
     }
-    let (mic, sys) = ((mic / n as f32).sqrt(), (sys / n as f32).sqrt());
+    side_from_levels((mic / n as f32).sqrt(), (sys / n as f32).sqrt())
+}
+
+fn side_from_levels(mic: f32, sys: f32) -> Option<Side> {
     if mic < SILENCE_RMS && sys < SILENCE_RMS {
         return None;
     }
@@ -153,6 +183,11 @@ pub fn attribute(timeline: &[Window], start: f64, end: f64) -> Option<Side> {
     } else {
         Some(Side::Me)
     }
+}
+
+/// Side of one mixing window (same rule as `attribute`).
+pub fn window_side(w: &Window) -> Option<Side> {
+    side_from_levels(w.mic, w.sys)
 }
 
 /// Label every transcript line of a saved meeting and store the result.
@@ -283,6 +318,8 @@ pub async fn resolve_names(pool: &SqlitePool, meeting_id: &str) -> SpeakerNames 
 pub struct Line {
     pub id: String,
     pub speaker: Option<String>,
+    /// AIWAH: "me" (this microphone) or "them" (call audio), when the line was labelled.
+    pub side: Option<Side>,
     pub text: String,
     pub start: Option<f64>,
     pub end: Option<f64>,
@@ -308,11 +345,12 @@ pub async fn labelled_lines(pool: &SqlitePool, meeting_id: &str) -> Option<Vec<L
         rows.into_iter()
             .filter(|(_, t, _, _)| !t.trim().is_empty())
             .map(|(id, text, start, end)| {
-                let speaker = sides.get(&id).map(|s| match s {
+                let side = sides.get(&id).copied();
+                let speaker = side.map(|s| match s {
                     Side::Me => names.me.clone(),
                     Side::Them => names.them.clone(),
                 });
-                Line { id, speaker, text: text.trim().to_string(), start, end }
+                Line { id, speaker, side, text: text.trim().to_string(), start, end }
             })
             .collect(),
     )
@@ -382,9 +420,38 @@ mod tests {
 
     #[test]
     fn paragraphs_merge_consecutive_speakers() {
-        let l = |s: Option<&str>, t: &str| Line { id: t.into(), speaker: s.map(Into::into), text: t.into(), start: None, end: None };
+        let l = |s: Option<&str>, t: &str| Line { id: t.into(), speaker: s.map(Into::into), side: None, text: t.into(), start: None, end: None };
         let text = render_paragraphs(&[l(Some("Darani"), "Hi."), l(Some("Darani"), "Shall we start?"), l(Some("Anil"), "Yes."), l(None, "(noise)")]);
         assert_eq!(text, "Darani: Hi. Shall we start?\nAnil: Yes.\n(noise)");
+    }
+
+    #[test]
+    fn active_share_from_the_timeline() {
+        // 4 windows of 0.6 s: mic talks in 1, call audio in 2, 1 is silent.
+        let tl = vec![w(0.0, 0.2, 0.0), w(0.6, 0.0, 0.1), w(1.2, 0.0, 0.1), w(1.8, 0.001, 0.0)];
+        let (mic, sys) = active_pct(&tl).unwrap();
+        assert!((mic - 0.25).abs() < 1e-6 && (sys - 0.5).abs() < 1e-6);
+        assert!(active_pct(&[]).is_none());
+    }
+
+    #[test]
+    fn active_share_from_labelled_lines() {
+        let l = |side: Option<Side>, s: f64, e: f64| Line {
+            id: "x".into(),
+            speaker: None,
+            side,
+            text: "t".into(),
+            start: Some(s),
+            end: Some(e),
+        };
+        let lines = vec![l(Some(Side::Me), 0.0, 10.0), l(Some(Side::Them), 10.0, 40.0), l(None, 40.0, 50.0)];
+        let (mic, sys) = lines_active_pct(&lines, 100.0).unwrap();
+        assert!((mic - 0.1).abs() < 1e-9 && (sys - 0.3).abs() < 1e-9);
+        // Never above 1, whatever the lines add up to.
+        assert_eq!(lines_active_pct(&lines, 5.0).unwrap(), (1.0, 1.0));
+        // No sides, or unknown length: unknown.
+        assert!(lines_active_pct(&[l(None, 0.0, 1.0)], 10.0).is_none());
+        assert!(lines_active_pct(&lines, 0.0).is_none());
     }
 
     #[test]

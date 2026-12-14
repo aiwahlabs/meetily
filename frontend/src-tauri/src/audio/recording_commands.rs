@@ -32,10 +32,7 @@ use super::stream::LinuxStreamKind;
 use super::devices::discovery::linux_device_query;
 
 // Import transcription modules
-use super::transcription::{
-    self,
-    reset_speech_detected_flag,
-};
+use super::transcription::reset_speech_detected_flag;
 
 // Re-export TranscriptUpdate for backward compatibility
 pub use super::transcription::TranscriptUpdate;
@@ -74,7 +71,7 @@ fn recording_live() -> bool {
 /// that lock (e.g. inside a `RECORDING_MANAGER.lock()` scope) — the std Mutex
 /// is non-reentrant and it would self-deadlock. All current callers invoke it
 /// outside any held lock; keep it that way.
-fn session_live(s: &Arc<super::RecordingState>) -> bool {
+pub(super) fn session_live(s: &Arc<super::RecordingState>) -> bool {
     recording_live()
         && RECORDING_MANAGER
             .lock()
@@ -129,6 +126,7 @@ fn finalize_recording_start() {
     IS_RECORDING.store(true, Ordering::SeqCst);
     MIC_FALLBACK_FAILED_ATTEMPTS.store(0, Ordering::SeqCst); // fresh mic-recovery budget per session
     reset_speech_detected_flag(); // reset speech-detected emit latch for the new session
+    crate::autorec::meta::mark_started(); // AIWAH: exact start for HQ
 }
 
 // Global recording manager and transcription task to keep them alive during recording
@@ -140,7 +138,7 @@ static TRANSCRIPT_LISTENER_ID: Mutex<Option<tauri::EventId>> = Mutex::new(None);
 
 const TRANSCRIPTION_RUNTIME_START_ERROR_CODE: &str =
     "TRANSCRIPTION_RUNTIME_INITIALIZATION_FAILED";
-const TRANSCRIPTION_RUNTIME_USER_MESSAGE: &str = "Speech recognition could not initialize. Restart Meetily. If the problem continues, repair or reinstall the app.";
+const TRANSCRIPTION_RUNTIME_USER_MESSAGE: &str = "Speech recognition could not initialize. Restart Aiwah Minutes. If the problem continues, repair or reinstall the app.";
 
 // ============================================================================
 // PUBLIC TYPES
@@ -456,23 +454,7 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
         ));
     }
 
-    // Validate that transcription models are available before starting recording
-    info!("🔍 Validating transcription model availability before starting recording...");
-    if let Err(validation_error) = transcription::validate_transcription_model_ready(&app).await {
-        error!("Model validation failed: {}", validation_error);
-
-        // Emit error event for frontend - actionable: false to show toast instead of modal
-        // (download progress is already shown in top-right toast)
-        let _ = app.emit("transcription-error", serde_json::json!({
-            "error": validation_error,
-            "userMessage": format!("Recording cannot start: {}", validation_error),
-            "actionable": false,
-            "phase": "startup"
-        }));
-
-        return Err(validation_error);
-    }
-    info!("✅ Transcription model validation passed");
+    // AIWAH: no speech model is needed to record; the saved audio is transcribed after the call.
 
     // Notify frontend that startup has begun (surfaces STARTING state)
     app.emit("recording-starting", serde_json::json!({
@@ -490,7 +472,8 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
                     prefs.preferred_system_device.clone(),
                     cfg!(target_os = "linux"),
                 )?;
-                (prefs.auto_save, mic, system)
+                // AIWAH: the transcript is written from the saved audio, so the recording is always kept.
+                (true, mic, system)
             }
             Err(e) => {
                 return Err(format!("Failed to load recording preferences: {}", e));
@@ -586,45 +569,9 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     finalize_recording_start();
     drop(engine_lifecycle_guard);
 
-    // Start optimized parallel transcription task and store handle
-    let task_handle = transcription::start_transcription_task(app.clone(), transcription_receiver);
-    {
-        let mut global_task = TRANSCRIPTION_TASK.lock().unwrap();
-        *global_task = Some(task_handle);
-    }
-
-    // CRITICAL: Listen for transcript-update events and save to recording manager
-    // This enables transcript history persistence for page reload sync
-    // Store listener ID for cleanup during stop_recording to ensure microphone is released
-    {
-        use tauri::Listener;
-        let listener_id = app.listen("transcript-update", move |event: tauri::Event| {
-            // Parse the transcript update from the event payload
-            if let Ok(update) = serde_json::from_str::<TranscriptUpdate>(event.payload()) {
-                // Create structured transcript segment
-                let segment = crate::audio::recording_saver::TranscriptSegment {
-                    id: format!("seg_{}", update.sequence_id),
-                    text: update.text.clone(),
-                    audio_start_time: update.audio_start_time,
-                    audio_end_time: update.audio_end_time,
-                    duration: update.duration,
-                    display_time: update.timestamp.clone(), // Use wall-clock timestamp for display
-                    confidence: update.confidence,
-                    sequence_id: update.sequence_id,
-                };
-
-                // Save to recording manager
-                if let Ok(manager_guard) = RECORDING_MANAGER.lock() {
-                    if let Some(manager) = manager_guard.as_ref() {
-                        manager.add_transcript_segment(segment);
-                    }
-                }
-            }
-        });
-        let mut global_listener = TRANSCRIPT_LISTENER_ID.lock().unwrap();
-        *global_listener = Some(listener_id);
-        info!("✅ Transcript-update event listener registered for history persistence");
-    }
+    // AIWAH: nothing is transcribed during the call. With the receiver dropped the pipeline skips
+    // speech detection; the mixed recording and the me/them loudness timeline are unaffected.
+    drop(transcription_receiver);
 
     // Emit success event
     app.emit("recording-started", serde_json::json!({
@@ -684,23 +631,7 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
         ));
     }
 
-    // Validate that transcription models are available before starting recording
-    info!("🔍 Validating transcription model availability before starting recording...");
-    if let Err(validation_error) = transcription::validate_transcription_model_ready(&app).await {
-        error!("Model validation failed: {}", validation_error);
-
-        // Emit error event for frontend - actionable: false to show toast instead of modal
-        // (download progress is already shown in top-right toast)
-        let _ = app.emit("transcription-error", serde_json::json!({
-            "error": validation_error,
-            "userMessage": format!("Recording cannot start: {}", validation_error),
-            "actionable": false,
-            "phase": "startup"
-        }));
-
-        return Err(validation_error);
-    }
-    info!("✅ Transcription model validation passed");
+    // AIWAH: no speech model is needed to record; the saved audio is transcribed after the call.
 
     // Notify frontend that startup has begun (surfaces STARTING state)
     app.emit("recording-starting", serde_json::json!({
@@ -710,7 +641,7 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     let prefs = super::recording_preferences::load_recording_preferences(&app).await
         .map_err(|e| format!("Failed to load recording preferences: {}", e))?;
     let (mic_device_name, system_device_name) = super::recording_preferences::resolve_start_devices(&prefs, mic_device_name, system_device_name).await?;
-    let auto_save = prefs.auto_save;
+    let auto_save = true; // AIWAH: the transcript is written from the saved audio
 
     #[cfg(target_os = "linux")]
     let (mic_device, system_device) = resolve_linux_devices_for_start(&app, mic_device_name.as_deref(), system_device_name.as_deref()).await?;
@@ -800,45 +731,9 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     finalize_recording_start();
     drop(engine_lifecycle_guard);
 
-    // Start optimized parallel transcription task and store handle
-    let task_handle = transcription::start_transcription_task(app.clone(), transcription_receiver);
-    {
-        let mut global_task = TRANSCRIPTION_TASK.lock().unwrap();
-        *global_task = Some(task_handle);
-    }
-
-    // CRITICAL: Listen for transcript-update events and save to recording manager
-    // This enables transcript history persistence for page reload sync
-    // Store listener ID for cleanup during stop_recording to ensure microphone is released
-    {
-        use tauri::Listener;
-        let listener_id = app.listen("transcript-update", move |event: tauri::Event| {
-            // Parse the transcript update from the event payload
-            if let Ok(update) = serde_json::from_str::<TranscriptUpdate>(event.payload()) {
-                // Create structured transcript segment
-                let segment = crate::audio::recording_saver::TranscriptSegment {
-                    id: format!("seg_{}", update.sequence_id),
-                    text: update.text.clone(),
-                    audio_start_time: update.audio_start_time,
-                    audio_end_time: update.audio_end_time,
-                    duration: update.duration,
-                    display_time: update.timestamp.clone(), // Use wall-clock timestamp for display
-                    confidence: update.confidence,
-                    sequence_id: update.sequence_id,
-                };
-
-                // Save to recording manager
-                if let Ok(manager_guard) = RECORDING_MANAGER.lock() {
-                    if let Some(manager) = manager_guard.as_ref() {
-                        manager.add_transcript_segment(segment);
-                    }
-                }
-            }
-        });
-        let mut global_listener = TRANSCRIPT_LISTENER_ID.lock().unwrap();
-        *global_listener = Some(listener_id);
-        info!("✅ Transcript-update event listener registered for history persistence");
-    }
+    // AIWAH: nothing is transcribed during the call. With the receiver dropped the pipeline skips
+    // speech detection; the mixed recording and the me/them loudness timeline are unaffected.
+    drop(transcription_receiver);
 
     // Emit success event
     app.emit("recording-started", serde_json::json!({
@@ -896,6 +791,7 @@ async fn stop_recording_for_session<R: Runtime>(
             Err(outcome) => return Ok(outcome),
         }
     };
+    crate::autorec::meta::mark_stopped(); // AIWAH: exact stop for HQ
 
     // Emit shutdown progress to frontend
     let _ = app.emit(
@@ -1009,95 +905,6 @@ async fn stop_recording_for_session<R: Runtime>(
         progress_task.abort();
     } else {
         info!("ℹ️ No transcription task found to wait for");
-    }
-
-    // Step 3: Now safely unload Whisper model after ALL chunks are processed
-    let _ = app.emit(
-        "recording-shutdown-progress",
-        serde_json::json!({
-            "stage": "unloading_model",
-            "message": "Unloading speech recognition model...",
-            "progress": 70
-        }),
-    );
-
-    info!("🧠 All transcript chunks processed. Now safely unloading transcription model...");
-
-    // Determine which provider was used and unload the appropriate model (with timeout)
-    let config = match tokio::time::timeout(
-        tokio::time::Duration::from_secs(30), // 30 seconds max for DB operation
-        crate::api::api::api_get_transcript_config(
-            app.clone(),
-            app.clone().state(),
-            None,
-        )
-    )
-    .await
-    {
-        Ok(Ok(Some(config))) => Some(config.provider),
-        Ok(Ok(None)) => None,
-        Ok(Err(e)) => {
-            warn!("⚠️ Failed to get transcript config: {:?}", e);
-            None
-        }
-        Err(_) => {
-            warn!("⏱️ Transcript config timeout (30s), continuing shutdown");
-            None
-        }
-    };
-
-    match config.as_deref() {
-        Some("parakeet") => {
-            info!("🦜 Unloading Parakeet model...");
-            let engine_clone = {
-                let engine_guard = crate::parakeet_engine::commands::PARAKEET_ENGINE
-                    .lock()
-                    .unwrap();
-                engine_guard.as_ref().cloned()
-            };
-
-            if let Some(engine) = engine_clone {
-                let current_model = engine
-                    .get_current_model()
-                    .await
-                    .unwrap_or_else(|| "unknown".to_string());
-                info!("Current Parakeet model before unload: '{}'", current_model);
-
-                if engine.unload_model().await {
-                    info!("✅ Parakeet model '{}' unloaded successfully", current_model);
-                } else {
-                    warn!("⚠️ Failed to unload Parakeet model '{}'", current_model);
-                }
-            } else {
-                warn!("⚠️ No Parakeet engine found to unload model");
-            }
-        }
-        _ => {
-            // Default to Whisper
-            info!("🎤 Unloading Whisper model...");
-            let engine_clone = {
-                let engine_guard = crate::whisper_engine::commands::WHISPER_ENGINE
-                    .lock()
-                    .unwrap();
-                engine_guard.as_ref().cloned()
-            };
-
-            if let Some(engine) = engine_clone {
-                let current_model = engine
-                    .get_current_model()
-                    .await
-                    .unwrap_or_else(|| "unknown".to_string());
-                info!("Current Whisper model before unload: '{}'", current_model);
-
-                if engine.unload_model().await {
-                    info!("✅ Whisper model '{}' unloaded successfully", current_model);
-                } else {
-                    warn!("⚠️ Failed to unload Whisper model '{}'", current_model);
-                }
-            } else {
-                warn!("⚠️ No Whisper engine found to unload model");
-            }
-        }
     }
 
     // Step 3.5: Track meeting ended analytics with privacy-safe metadata
@@ -1551,12 +1358,10 @@ async fn do_mic_swap(device_name: &str, expected_device_name: &str, session: &Ar
         if !Arc::ptr_eq(manager.get_state(), session) {
             return Err("Session changed before hot-swap — aborting".to_string());
         }
-        #[cfg(target_os = "linux")]
+        // AIWAH: a stale disconnect must not replace a mic that already moved (all platforms).
         if manager.get_state().get_microphone_device().as_ref().map(|d| d.name.as_str()) != Some(expected_device_name) {
             return Ok(false);
         }
-        #[cfg(not(target_os = "linux"))]
-        let _ = expected_device_name;
         manager.take_mic_stream_for_swap()
     }; // lock released
 
@@ -1638,18 +1443,111 @@ async fn do_mic_swap(device_name: &str, expected_device_name: &str, session: &Ar
     Ok(true)
 }
 
+/// Result of a role swap that did not fail.
+#[cfg(not(target_os = "linux"))]
+pub(super) enum SwapOutcome {
+    Done,
+    /// Nothing changed: the active device is no longer the expected one, or another swap is running.
+    Skipped,
+}
+
+/// AIWAH: move one role (microphone or system audio) to `device_name` while recording.
+/// Same phased locking as `do_mic_swap`; if the new device cannot be opened the previous one is
+/// reopened so the role is not left silent.
+#[cfg(not(target_os = "linux"))]
+pub(super) async fn swap_role_stream(
+    microphone: bool,
+    device_name: &str,
+    expected: Option<&str>,
+    session: &Arc<super::RecordingState>,
+) -> Result<SwapOutcome, String> {
+    if MIC_SWAP_IN_PROGRESS.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+        return Ok(SwapOutcome::Skipped);
+    }
+    struct SwapGuard;
+    impl Drop for SwapGuard {
+        fn drop(&mut self) {
+            MIC_SWAP_IN_PROGRESS.store(false, Ordering::SeqCst);
+        }
+    }
+    let _guard = SwapGuard;
+
+    let (role, kind) = if microphone {
+        (super::recording_state::DeviceType::Microphone, super::DeviceType::Input)
+    } else {
+        (super::recording_state::DeviceType::System, super::DeviceType::Output)
+    };
+
+    // Phase 1: verify identity and take the old stream out; tear it down outside the lock.
+    let (old_stream, old_device) = {
+        let mut guard = RECORDING_MANAGER.lock().unwrap();
+        let manager = guard.as_mut().ok_or_else(|| "Recording manager not available".to_string())?;
+        if !manager.is_recording() || !Arc::ptr_eq(manager.get_state(), session) {
+            return Err("Recording stopped or session changed".to_string());
+        }
+        let active = if microphone { session.get_microphone_device() } else { session.get_system_device() };
+        if active.as_ref().map(|d| d.name.as_str()) != expected {
+            return Ok(SwapOutcome::Skipped);
+        }
+        let stream = if microphone { manager.take_mic_stream_for_swap() } else { manager.take_system_stream_for_swap() };
+        (stream, active)
+    };
+    if let Some(stream) = old_stream {
+        if let Err(e) = stream.stop().await {
+            warn!("[DEVICE_SWAP] Failed to stop old stream (proceeding): {}", e);
+        }
+    }
+
+    // Phase 2: open the new device without holding the lock.
+    let install = |stream: super::stream::AudioStream, device: Arc<super::AudioDevice>| {
+        let mut guard = RECORDING_MANAGER.lock().unwrap();
+        match guard.as_mut() {
+            Some(manager) if recording_live() && Arc::ptr_eq(manager.get_state(), session) => {
+                if microphone {
+                    manager.set_mic_stream_after_swap(stream, device, None);
+                } else {
+                    manager.set_system_stream_after_swap(stream, device);
+                }
+                None
+            }
+            _ => Some(stream),
+        }
+    };
+    let new_device = Arc::new(super::AudioDevice::new(device_name.to_string(), kind.clone()));
+    match super::stream::AudioStream::create(new_device.clone(), session.clone(), role.clone(), None).await {
+        Ok(stream) => {
+            if let Some(stale) = install(stream, new_device) {
+                let _ = stale.stop().await;
+                return Err("Recording stopped during device switch".to_string());
+            }
+            info!("[DEVICE_SWAP] {} now captures '{}'", if microphone { "Microphone" } else { "System audio" }, device_name);
+            Ok(SwapOutcome::Done)
+        }
+        Err(e) => {
+            if let Some(previous) = old_device.filter(|d| d.name != device_name) {
+                if let Ok(stream) = super::stream::AudioStream::create(previous.clone(), session.clone(), role, None).await {
+                    if let Some(stale) = install(stream, previous) {
+                        let _ = stale.stop().await;
+                    }
+                }
+            }
+            Err(format!("Failed to open '{}': {}", device_name, e))
+        }
+    }
+}
+
+/// Devices the recording is capturing from right now, and whether each follows the OS default.
+#[tauri::command]
+pub async fn get_recording_devices() -> Result<Option<super::device_follow::DevicesInUse>, String> {
+    let session = RECORDING_MANAGER.lock().unwrap().as_ref().map(|m| m.get_state().clone());
+    Ok(session.filter(|_| recording_live()).map(|s| super::device_follow::devices_in_use(&s)))
+}
+
 /// Background processor for device monitor events during a recording session.
 ///
-/// The ONLY mid-recording mic switch that is allowed is the fallback from a
-/// dead device to the system default, triggered by the device monitor's
-/// DeviceDisconnected event. Any other device event is explicitly ignored —
-/// recording stays on whatever device was picked at start time until the
-/// meeting ends.
-///
-/// Rationale: auto-swapping to a freshly-connected BT device during recording
-/// triggers a reliable hang inside cpal's stream creation on macOS. Locking
-/// the device at start eliminates that hang and also makes the recording
-/// session predictable.
+/// Device monitor events are handled here: a dead explicit device falls back to the
+/// default. AIWAH: roles left on Automatic also follow default-device changes
+/// (headphones in/out) through `device_follow` (Windows/macOS) or `follow_linux_default`.
 ///
 /// The task stops automatically when the receiver is dropped (recording
 /// ends / monitor stops).
@@ -1659,9 +1557,11 @@ fn spawn_device_event_processor<R: Runtime>(
     session: Arc<super::RecordingState>,
     follow_defaults: (bool, bool),
 ) {
+    super::device_follow::set_follow_flags(follow_defaults);
+    #[cfg(not(target_os = "linux"))]
+    super::device_follow::spawn_follow_task(app.clone(), session.clone(), follow_defaults);
+    super::device_follow::emit_devices_changed(&app, &session);
     tokio::spawn(async move {
-        #[cfg(not(target_os = "linux"))]
-        let _ = follow_defaults;
         #[cfg(target_os = "linux")]
         let mut default_attempts = [(String::new(), 0u8), (String::new(), 0u8)];
         #[cfg(target_os = "linux")]
@@ -1740,13 +1640,18 @@ fn spawn_device_event_processor<R: Runtime>(
                         repair_linux_stream(&app, &session, microphone, &mut default_attempts[index], Some(device_name)).await;
                     }
                     #[cfg(not(target_os = "linux"))]
-                    if matches!(device_type, DeviceMonitorType::Microphone) {
+                    {
                         let name = device_name.clone();
                         let app_clone = app.clone();
                         let session = session.clone();
-                        tokio::spawn(async move {
-                            trigger_mic_fallback_to_default(app_clone, name, session).await;
-                        });
+                        if matches!(device_type, DeviceMonitorType::Microphone) {
+                            tokio::spawn(async move {
+                                trigger_mic_fallback_to_default(app_clone, name, session).await;
+                            });
+                        } else {
+                            // AIWAH: a system-audio output that disappears falls back to the default output.
+                            tokio::spawn(super::device_follow::fallback_system_to_default(app_clone, session, name));
+                        }
                     }
                 }
                 DeviceEvent::DeviceReconnected { ref device_name, ref device_type } => {

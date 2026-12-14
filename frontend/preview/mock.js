@@ -1,7 +1,7 @@
 // AIWAH preview: stand-in for the Tauri IPC bridge so the exported UI runs in a normal
 // browser with sample data (no native code, no real Google, no recording). Used by
 // `pnpm preview` (preview/serve.js), which injects this file into every page.
-// Pick a state with ?mock=routing | indic-installed | signedout | onboarding | pop-adhoc | pop-calendar | pop-recording | pop-saved
+// Pick a state with ?mock=routing | recording | indic-installed | signedout | onboarding | pop-adhoc | pop-calendar | pop-recording | pop-saved
 (() => {
   window.alert = (m) => console.warn("[alert suppressed] " + m);
   const now = Date.now();
@@ -42,18 +42,21 @@
     "pop-recording": { window: "floating", floating: { ...popBase, mode: "recording", platform: "google_meet", platformLabel: "Google Meet", appName: "Chrome", title: "Discovery call — Kerala City Hall", startedAt: iso2(-0.4), source: "calendar" } },
     "pop-saved": { window: "floating", floating: { ...popBase, mode: "saved", title: "Discovery call — Kerala City Hall", expiresAt: iso2(0.2), consentReminder: false, meetingId: "m-1" } },
   };
-  PRESETS["routing"] = { routing: { meetingId: "m-1", state: "transcribing", language: "ml", engine: "indic", message: "Transcribing in Malayalam…" } };
+  PRESETS["routing"] = { routing: { meetingId: "m-1", state: "transcribing", language: "ml", engine: "sarvam", message: "Transcribing Malayalam to English…", progress: 40 }, noTranscripts: true, noSummary: true };
+  PRESETS["recording"] = { recording: true };
   PRESETS["indic-installed"] = { indicInstalled: true };
   const preset = new URLSearchParams(location.search).get("mock");
   const state = window.__AIWAH_MOCK_STATE__ || PRESETS[preset] || {};
   const handlers = {
     get_onboarding_status: () => ({ version: "1", completed: state.onboarded !== false, current_step: state.onboarded === false ? 1 : 4, model_status: { parakeet: state.onboarded === false ? "not_downloaded" : "downloaded", summary: "downloaded" }, last_updated: new Date().toISOString() }),
     check_first_launch: () => state.onboarded === false,
-    get_audio_devices: () => [{ name: "Microphone (Realtek Audio)", device_type: "Input" }, { name: "Speakers (Realtek Audio)", device_type: "Output" }],
+    get_audio_devices: () => [{ name: "Headset Microphone (boAt Rockerz)", device_type: "Input", is_default: true }, { name: "Microphone (Realtek Audio)", device_type: "Input" }, { name: "Headphones (boAt Rockerz)", device_type: "Output", is_default: true }, { name: "Speakers (Realtek Audio)", device_type: "Output" }],
+    get_recording_devices: () => state.recording ? { microphone: { name: "Headset Microphone (boAt Rockerz)", label: "Headset Microphone (boAt Rockerz)", following_default: true }, system: { name: "Headphones (boAt Rockerz)", label: "Headphones (boAt Rockerz)", following_default: true } } : null,
+    get_transcription_status: () => ({ chunks_in_queue: 0, is_processing: false, last_activity_ms: 0 }),
     get_ollama_models: () => [],
     api_get_model_config: () => ({ provider: "builtin-ai", model: "qwen3.5-2b", whisperModel: "", apiKey: null }),
     api_get_api_key: () => "",
-    get_recording_preferences: () => ({ save_folder: "C:\Users\me\Music\meetily-recordings", auto_save: true, file_format: "mp4", device_selection_version: [1, 1], preferred_mic_device: null, preferred_system_device: null }),
+    get_recording_preferences: () => ({ save_folder: "C:\\Users\\me\\Music\\meetily-recordings", auto_save: true, file_format: "mp4", device_selection_version: [1, 1], preferred_mic_device: null, preferred_system_device: null }),
     get_recording_state: () => ({ is_recording: !!state.recording, is_paused: false, is_active: !!state.recording, recording_duration: state.recording ? 754 : null, active_duration: null, total_pause_duration: 0, current_pause_duration: null }),
     doodle_sync: () => null,
     set_language_preference: () => null,
@@ -64,30 +67,51 @@
     api_get_meetings: () => meetings,
     autorec_list_meeting_meta: () => meta,
     calendar_get_status: () => ({ connected: true, accountEmail: "darani@aiwahlabs.com", hasClientId: true, clientIdHint: "1234…apps" }),
+    calendar_list_range: (a) => {
+      const from = new Date(a.start).getTime(), to = new Date(a.end).getTime();
+      const day = (d, h, m = 0) => { const x = new Date(now); x.setDate(x.getDate() + d); x.setHours(h, m, 0, 0); return x.toISOString(); };
+      const allDay = (d, n) => { const x = new Date(now); x.setUTCDate(x.getUTCDate() + d); x.setUTCHours(0, 0, 0, 0); const y = new Date(x); y.setUTCDate(y.getUTCDate() + n); return [x.toISOString(), y.toISOString()]; };
+      const [ws, we] = allDay(-1, 3);
+      const extra = [
+        { id: "x-1", title: "Engineering catch-up", start: day(-1, 10), end: day(-1, 10, 30), meetingUrl: "https://meet.google.com/eng-daily-xyz", attendees: events[1].attendees },
+        { id: "x-2", title: "Fayeda Tours — itinerary review", start: day(-2, 15), end: day(-2, 16), meetingUrl: "https://meet.google.com/fay-tour-rev", attendees: events[5].attendees },
+        { id: "x-3", title: "Engineering catch-up", start: day(1, 10), end: day(1, 10, 30), meetingUrl: "https://meet.google.com/eng-daily-xyz", attendees: events[1].attendees },
+        { id: "x-4", title: "Offsite in Kochi", start: ws, end: we, allDay: true, meetingUrl: null, attendees: [] },
+      ];
+      return [...events, ...extra]
+        .map((e) => ({ organizerEmail: null, selfResponse: "accepted", description: null, htmlLink: "https://calendar.google.com/", allDay: false, ...e }))
+        .filter((e) => new Date(e.end).getTime() > from && new Date(e.start).getTime() < to);
+    },
     calendar_list_events: (a) => events.filter((e) => new Date(e.start).getTime() < Date.now() + ((a && a.hoursAhead) || 24) * 3600000),
     aiwah_account_status: () => state.account ?? { signedIn: true, email: "darani@aiwahlabs.com", name: "Darani", picture: null, domainOk: true },
-    autorec_get_settings: () => ({ floatingButton: false, promptOnMic: true, autoRecordCalendar: false, autoRecordMeet: true, autoStop: true, consentReminder: true, deleteAudioAfterSync: false, excludedApps: "", excludedKeywords: "personal, private", startAtLogin: true, notifyCalendar: true, showRecordingPill: true, mutedApps: [], detectLanguage: true, indicLanguages: ["ml", "ta", "hi"] }),
+    autorec_get_settings: () => ({ floatingButton: false, promptOnMic: true, autoRecordCalendar: false, autoRecordMeet: true, autoStop: true, consentReminder: true, deleteAudioAfterSync: false, excludedApps: "", excludedKeywords: "personal, private", startAtLogin: true, notifyCalendar: true, showRecordingPill: true, mutedApps: [], detectLanguage: true, indicLanguages: ["ml", "ta", "hi"], autoSummary: true }),
+    autorec_detect_now: () => ({ micUsers: [{ appId: "chrome.exe", displayName: "Google Chrome" }], detected: { platform: "google_meet", appName: "Google Chrome", appId: "chrome.exe", windowTitle: "Meet - abc-defg-hij", via: "browser tab", tabsChecked: true }, calls: [{ platform: "google_meet", appName: "Google Chrome", appId: "chrome.exe", windowTitle: "Meet - abc-defg-hij", via: "browser tab", tabsChecked: true }], browsers: [{ browser: "Google Chrome", tabsReadable: true, windowCount: 2, tabCount: 14, meetTab: "Meet - abc-defg-hij", via: "browser tab" }], perAppSupported: true }),
+    aiwah_sarvam_usage: () => ({ configured: true, pricePerMinuteInr: 0.49, monthMinutes: 312, totalMinutes: 846, monthCostInr: 152.88, totalCostInr: 414.54, keys: [
+      { label: "Key 1 · …a91f", monthMinutes: 240, totalMinutes: 702, requests: 1688, status: "ok", lastUsed: iso(-90), monthCostInr: 117.6, totalCostInr: 343.98 },
+      { label: "Key 2 · …04bc", monthMinutes: 72, totalMinutes: 144, requests: 346, status: "rate_limited", lastUsed: iso(-300), monthCostInr: 35.28, totalCostInr: 70.56 },
+      { label: "Key 3 · …7d22", monthMinutes: 0, totalMinutes: 0, requests: 0, status: null, lastUsed: null, monthCostInr: 0, totalCostInr: 0 } ] }),
     autorec_get_floating_state: () => state.floating ?? { mode: "idle" },
     autorec_get_prompt_state: () => state.prompt ?? null,
     hq_get_settings: () => ({ baseUrl: "https://hq-api.aiwahconnect.com", hasApiKey: true, apiKeyHint: "xchg_…9f2a", autoSync: true, defaultProjectId: null, userEmail: "darani@aiwahlabs.com", userName: "Darani" }),
     hq_get_sync_status: () => [],
     is_recording: () => false,
     get_transcript_history: () => [],
-    api_get_transcript_config: () => ({ provider: "parakeet", model: "parakeet-tdt-0.6b-v3-int8" }),
-    get_app_version: () => "0.7.0",
+    api_get_transcript_config: () => ({ provider: "cohere", model: "cohere-transcribe-2.0-nano-int8" }),
+    cohere_has_available_models: () => true,
+    cohere_get_available_models: () => [{ name: "cohere-transcribe-2.0-nano-int8", size_mb: 614, status: "Available", quantization: "Int8", speed: "Fast", accuracy: "High", description: "" }],
+    get_app_version: () => "0.10.0",
     aiwah_open_url: () => null,
     builtin_ai_list_models: () => [{ name: "qwen3.5-2b", display_name: "Qwen 3.5 2B", status: { type: "downloaded" }, size_mb: 1500, description: "Fast" }],
     api_get_auto_generate_setting: () => true,
     get_notification_settings: () => ({ recording_notifications: true, time_based_reminders: false, meeting_reminders: false, respect_do_not_disturb: true, notification_sound: true, system_permission_granted: true, consent_given: true, manual_dnd_mode: false, notification_preferences: { show_recording_started: true, show_recording_stopped: true, show_recording_paused: true, show_recording_resumed: true, show_transcription_complete: true, show_meeting_reminders: false, show_system_errors: true, meeting_reminder_minutes: [5] } }),
-    get_database_directory: () => "C:\Users\me\AppData\Roaming\com.aiwahlabs.minutes",
-    whisper_get_models_directory: () => "C:\Users\me\AppData\Roaming\com.aiwahlabs.minutes\models",
-    get_default_recordings_folder_path: () => "C:\Users\me\Music\meetily-recordings",
+    get_database_directory: () => "C:\\Users\\me\\AppData\\Roaming\\com.aiwahlabs.minutes",
+    whisper_get_models_directory: () => "C:\\Users\\me\\AppData\\Roaming\\com.aiwahlabs.minutes\\models",
+    get_default_recordings_folder_path: () => "C:\\Users\\me\\Music\\meetily-recordings",
     parakeet_get_available_models: () => [{ name: "parakeet-tdt-0.6b-v3-int8", size_mb: 670, status: "Available", quantization: "Int8", speed: "Fast", accuracy: "High", description: "" }],
     whisper_get_available_models: () => [],
     get_audio_backend_info: () => [{ id: "default", name: "Default", description: "System default" }],
     get_current_audio_backend: () => "default",
     api_list_templates: () => [{ id: "standard_meeting", name: "Standard meeting", description: "Summary, decisions, action items" }],
-    api_get_meeting_summary_language: () => null,
     api_get_meeting_metadata: (a) => ({ id: a?.meetingId || "m-1", title: "Discovery call — Fayeda Tours", created_at: iso(-120), updated_at: iso(-60), folder_path: null }),
     api_get_summary: () => state.noSummary ? null : ({ status: "completed", data: { MeetingName: "Discovery call — Fayeda Tours", markdown: ["## Summary", "", "Fayeda Tours wants a booking CRM for Kerala tour packages. They currently use WhatsApp and spreadsheets.", "", "## Action items", "", "- Abil: send proposal by Friday", "- Darani: prototype the itinerary builder", "", "## Decisions", "", "- Start with a 4-week pilot."].join(String.fromCharCode(10)) } }),
     api_get_meeting_transcripts: () => state.noTranscripts ? ({ transcripts: [], total_count: 0, has_more: false }) : ({ transcripts: [
@@ -101,12 +125,12 @@
     api_search_transcripts: () => [],
     aiwah_transcript_speakers: () => ({ names: { me: "Darani S", them: "Anil Kumar" }, sides: { t1: "me", t2: "them", t3: "them", t4: "me", t5: "them" } }),
     aiwah_routing_state: () => state.routing ?? null,
-    aiwah_meeting_language: () => ["en", "parakeet"],
+    aiwah_meeting_language: () => ["en", "cohere"],
     autorec_record_event: () => null,
-    indic_pack_status: () => state.indicInstalled ? { installed: true, bytesOnDisk: 2650000000, downloadBytes: 2650000000, downloading: false } : { installed: false, bytesOnDisk: 0, downloadBytes: 2650000000, downloading: false },
+    indic_pack_status: () => state.indicInstalled ? { installed: true, bytesOnDisk: 148000000, downloadBytes: 0, downloading: false, transcriptionReady: true } : { installed: false, bytesOnDisk: 0, downloadBytes: 148000000, downloading: false, transcriptionReady: true },
     indic_pack_download: () => new Promise((r) => setTimeout(r, 1500)),
     indic_pack_cancel: () => null,
-    indic_pack_delete: () => ({ installed: false, bytesOnDisk: 0, downloadBytes: 2650000000, downloading: false }),
+    indic_pack_delete: () => ({ installed: false, bytesOnDisk: 0, downloadBytes: 148000000, downloading: false, transcriptionReady: true }),
   };
   let cb = 1;
   window.__TAURI_INTERNALS__ = {

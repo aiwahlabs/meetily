@@ -6,7 +6,7 @@
 import React, { useEffect, useMemo } from 'react';
 import Link from 'next/link';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
-import { CalendarDays, Home, MessageSquare, Mic, NotebookPen, Settings, Upload } from 'lucide-react';
+import { CalendarDays, Home, Image as ImageIcon, Mic, NotebookPen, Settings, Upload } from 'lucide-react';
 import { Sidebar, SidebarGroup, SidebarItem } from '@/components/ui/sidebar';
 import { Button, IconButton } from '@/components/ui/button';
 import { ProfileMenu } from '@/components/ui/profile-menu';
@@ -14,6 +14,7 @@ import { Tooltip } from '@/components/ui/tooltip';
 import { PlatformIcon } from '@/components/aiwah/PlatformIcon';
 import { useAccountStatus } from '@/components/aiwah/useAccountStatus';
 import { account, PLATFORMS, type Platform } from '@/lib/aiwah/api';
+import { useMyAvatarSrc } from '@/lib/aiwah/avatar';
 import { useRecordingState } from '@/contexts/RecordingStateContext';
 import { useImportDialog } from '@/contexts/ImportDialogContext';
 import { useConfig } from '@/contexts/ConfigContext';
@@ -43,6 +44,7 @@ const AppSidebar: React.FC = () => {
   const { openImportDialog } = useImportDialog();
   const { betaFeatures } = useConfig();
   const { status: acct } = useAccountStatus();
+  const avatarSrc = useMyAvatarSrc(acct?.signedIn ? acct : null);
   const meta = useMeetingMeta(meetings);
 
   // The tray's "Settings" entry calls window.openSettings().
@@ -100,9 +102,6 @@ const AppSidebar: React.FC = () => {
             Import audio
           </SidebarItem>
         )}
-        <SidebarItem icon={<MessageSquare />} render={link('/feedback')} active={pathname === '/feedback'}>
-          Send feedback
-        </SidebarItem>
         <SidebarItem icon={<Settings />} render={link('/settings')} active={onSettings}>
           Settings
         </SidebarItem>
@@ -111,10 +110,14 @@ const AppSidebar: React.FC = () => {
         <ProfileMenu
           variant={isCollapsed ? 'avatar' : 'full'}
           align="start"
-          user={{ name: displayName, email: acct.email ?? '', avatarUrl: acct.picture ?? undefined }}
-          items={[{ id: 'settings', label: 'Settings', icon: <Settings /> }]}
+          user={{ name: displayName, email: acct.email ?? '', avatarUrl: avatarSrc }}
+          items={[
+            { id: 'avatar', label: 'Change picture', icon: <ImageIcon /> },
+            { id: 'settings', label: 'Settings', icon: <Settings /> },
+          ]}
           onNavigate={(id) => {
             if (id === 'settings') router.push('/settings');
+            if (id === 'avatar') router.push('/settings#account');
           }}
           hideTheme
           onSignOut={async () => {

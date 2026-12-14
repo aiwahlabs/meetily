@@ -92,6 +92,7 @@ export function RetranscribeDialog({
     const name = selectedModelKey.slice(colonIndex + 1);
     return availableModels.find(m => m.provider === provider && m.name === name);
   }, [selectedModelKey, availableModels]);
+  // AIWAH: Cohere takes a language too: an Indian language is transcribed online by Sarvam, in English.
   const isParakeetModel = selectedModelDetails?.provider === 'parakeet';
 
   useEffect(() => {
@@ -330,7 +331,7 @@ export function RetranscribeDialog({
                   <span className="text-sm font-medium">Language</span>
                 </div>
                 <p className="text-xs text-muted-foreground">
-                  Language selection isn't supported for Parakeet. It always uses automatic detection.
+                  Language selection isn't available for this model. It uses automatic detection.
                 </p>
               </div>
             )

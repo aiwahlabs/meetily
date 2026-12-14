@@ -1,9 +1,8 @@
 "use client";
 
-import { Button } from '@/components/ui-legacy/button';
-import { ButtonGroup } from '@/components/ui-legacy/button-group';
 import { Copy, Save, Loader2 } from 'lucide-react';
 import Analytics from '@/lib/analytics';
+import { ToolbarButton } from './PanelHeader';
 
 interface SummaryUpdaterButtonGroupProps {
   isSaving: boolean;
@@ -12,6 +11,7 @@ interface SummaryUpdaterButtonGroupProps {
   onCopy: () => Promise<void>;
 }
 
+// AIWAH: quiet icon actions; Save is highlighted only while there are unsaved edits.
 export function SummaryUpdaterButtonGroup({
   isSaving,
   isDirty,
@@ -19,47 +19,27 @@ export function SummaryUpdaterButtonGroup({
   onCopy,
 }: SummaryUpdaterButtonGroupProps) {
   return (
-    <ButtonGroup>
-      {/* Save button */}
-      <Button
-        variant="outline"
-        size="sm"
-        className={`${isDirty ? 'bg-green-200' : ""}`}
-        title={isSaving ? "Saving" : "Save Changes"}
+    <>
+      <ToolbarButton
+        label={isSaving ? 'Saving' : 'Save changes'}
+        variant={isDirty ? 'secondary' : 'ghost'}
+        disabled={isSaving}
         onClick={() => {
           Analytics.trackButtonClick('save_changes', 'meeting_details');
-          onSave();
+          void onSave();
         }}
-        disabled={isSaving}
       >
-        {isSaving ? (
-          <>
-            <Loader2 className="animate-spin" />
-            <span className="hidden @[40rem]:inline">Saving...</span>
-          </>
-        ) : (
-          <>
-            <Save />
-            <span className="hidden @[40rem]:inline">Save</span>
-          </>
-        )}
-      </Button>
-
-      {/* Copy button */}
-      <Button
-        variant="outline"
-        size="sm"
-        title="Copy Summary"
+        {isSaving ? <Loader2 className="motion-safe:animate-spin" /> : <Save />}
+      </ToolbarButton>
+      <ToolbarButton
+        label="Copy summary"
         onClick={() => {
           Analytics.trackButtonClick('copy_summary', 'meeting_details');
-          onCopy();
+          void onCopy();
         }}
-        className="cursor-pointer"
       >
         <Copy />
-        <span className="hidden @[40rem]:inline">Copy</span>
-      </Button>
-
-    </ButtonGroup>
+      </ToolbarButton>
+    </>
   );
 }

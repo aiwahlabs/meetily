@@ -484,14 +484,30 @@ struct CallExtras {
     /// Language the transcript is in ("en", "ml", …) and the engine that produced it.
     language: Option<String>,
     engine: Option<String>,
+    /// Google Calendar event of the call; HQ uses it to file the meeting under its project.
+    calendar_event_id: Option<String>,
+    /// Minutes' own id of this meeting, stable across retries and re-syncs.
+    client_meeting_id: String,
+    /// Calendar identity, room and exact recording times (see `autorec::meta`).
+    keys: crate::autorec::meta::CallKeys,
+    /// Never combine with teammates' recordings (per meeting, or combining switched off).
+    private: bool,
+    /// Share (0..1) of the recording with speech on the microphone / on the call audio.
+    mic_active_pct: Option<f64>,
+    sys_active_pct: Option<f64>,
 }
 
 impl CallExtras {
-    async fn load(pool: &SqlitePool, meeting_id: &str) -> Self {
+    async fn load(pool: &SqlitePool, meeting_id: &str, meeting: &LocalMeeting) -> Self {
         let meta = crate::autorec::meta::get_meta(pool, meeting_id).await;
         let me = crate::autorec::speakers::me_identity(pool).await;
         let my_email = me.0.clone();
         let (language, engine) = crate::autorec::router::meeting_language(pool, meeting_id).await;
+        let keys = crate::autorec::meta::get_call_keys(pool, meeting_id).await;
+        let state = crate::autorec::meta::get_hq_call_state(pool, meeting_id).await;
+        let combine = crate::autorec::settings::load(pool).await.combine_recordings;
+        let lines = crate::autorec::speakers::labelled_lines(pool, meeting_id).await;
+        let (mic_active_pct, sys_active_pct) = active_shares(meeting_id, meeting, &keys, lines.as_deref());
         Self {
             hq_platform: meta
                 .as_ref()
@@ -511,9 +527,15 @@ impl CallExtras {
                 .unwrap_or_default(),
             me,
             meeting_type: meta.as_ref().map(|m| m.meeting_type.clone()),
-            lines: crate::autorec::speakers::labelled_lines(pool, meeting_id).await,
+            lines,
             language,
             engine,
+            calendar_event_id: meta.as_ref().and_then(|m| m.calendar_event_id.clone()).filter(|id| !id.is_empty()),
+            client_meeting_id: meeting_id.to_string(),
+            keys,
+            private: state.private || !combine,
+            mic_active_pct,
+            sys_active_pct,
         }
     }
 
@@ -615,21 +637,109 @@ async fn auto_link(settings: &HqSettings, title: &str, extras: &CallExtras) -> (
     (None, None)
 }
 
+/// What HQ answered about duplicate recordings (all optional; older servers send none of it).
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Dedupe {
+    recording_id: Option<String>,
+    /// true: this recording joined an existing meeting of the same call.
+    matched: Option<bool>,
+    recordings_count: Option<i64>,
+    /// conference | calendar | fuzzy
+    match_method: Option<String>,
+}
+
+fn dedupe_from(body: &serde_json::Value) -> Dedupe {
+    let get = |k: &str| body.get(k).or_else(|| body.get("data").and_then(|d| d.get(k)));
+    Dedupe {
+        recording_id: get("recordingId").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string),
+        matched: get("matched").and_then(|v| v.as_bool()),
+        recordings_count: get("recordingsCount").and_then(|v| v.as_i64()),
+        match_method: get("matchMethod").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string),
+    }
+}
+
 enum PushOutcome {
-    Synced { mode: &'static str, hq_meeting_id: Option<String> },
+    Synced { mode: &'static str, hq_meeting_id: Option<String>, dedupe: Dedupe },
     UploadUnsupported,
 }
 
-async fn push_ingest(
+fn round3(x: f64) -> f64 {
+    (x * 1000.0).round() / 1000.0
+}
+
+fn ms_str(t: DateTime<Utc>) -> String {
+    t.to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+/// Exact recording start and stop (laptop clock) when known, else the saved-time estimate.
+fn recording_times(meeting: &LocalMeeting, keys: &crate::autorec::meta::CallKeys) -> (String, String) {
+    match (&keys.recording_started_at, &keys.recording_ended_at) {
+        (Some(s), Some(e)) => (s.clone(), e.clone()),
+        _ => meeting.time_range(),
+    }
+}
+
+fn recording_seconds(meeting: &LocalMeeting, keys: &crate::autorec::meta::CallKeys) -> f64 {
+    let parse = |s: &Option<String>| s.as_deref().and_then(|s| DateTime::parse_from_rfc3339(s).ok());
+    match (parse(&keys.recording_started_at), parse(&keys.recording_ended_at)) {
+        (Some(s), Some(e)) if e > s => (e - s).num_milliseconds() as f64 / 1000.0,
+        _ => meeting.duration_seconds(),
+    }
+}
+
+/// Speech share of each side (microphone, call audio): from the loudness timeline while the app
+/// still has it, else from the labelled lines. `None` for both when neither is known.
+fn active_shares(
+    meeting_id: &str,
+    meeting: &LocalMeeting,
+    keys: &crate::autorec::meta::CallKeys,
+    lines: Option<&[crate::autorec::speakers::Line]>,
+) -> (Option<f64>, Option<f64>) {
+    use crate::autorec::speakers;
+    let pair = speakers::active_pct(&recall_timeline(meeting_id))
+        .or_else(|| lines.and_then(|l| speakers::lines_active_pct(l, recording_seconds(meeting, keys))));
+    match pair {
+        Some((mic, sys)) => (Some(round3(mic)), Some(round3(sys))),
+        None => (None, None),
+    }
+}
+
+/// `Idempotency-Key` of an ingest: the same body replays; any change (new text, made private,
+/// a new link) goes through. The send time is left out.
+fn idempotency_key(client_meeting_id: &str, body: &serde_json::Value) -> String {
+    let mut stable = body.clone();
+    if let Some(r) = stable.get_mut("recording").and_then(|r| r.as_object_mut()) {
+        r.remove("clientSentAt");
+    }
+    let hash = crate::autorec::calendar::sha256(stable.to_string().as_bytes());
+    let hex: String = hash.iter().take(6).map(|b| format!("{:02x}", b)).collect();
+    format!("minutes-{}-{}", client_meeting_id, hex)
+}
+
+/// The person recording: the signed-in Google account, else the HQ key's own user.
+fn recorder(settings: &HqSettings, extras: &CallExtras) -> Option<(String, Option<String>)> {
+    let valid = |e: &Option<String>| e.as_deref().map(str::trim).filter(|e| e.contains('@')).map(str::to_string);
+    let (email, name) = match valid(&extras.me.0) {
+        Some(e) => (e, extras.me.1.clone()),
+        None => (valid(&settings.user_email)?, settings.user_name.clone()),
+    };
+    let name = name.map(|n| n.trim().chars().take(200).collect::<String>()).filter(|n| !n.is_empty());
+    Some((email, name))
+}
+
+/// The body of `POST /v1/meetings/ingest`. Everything new is additive: a server that does not
+/// know `recorder`, `calendar`, `conference` or `recording` ignores them.
+fn build_ingest_body(
     settings: &HqSettings,
     meeting: &LocalMeeting,
     project_id: Option<&str>,
     lead_id: Option<&str>,
     extras: &CallExtras,
     auto_linked: bool,
-) -> Result<PushOutcome, String> {
+    now: DateTime<Utc>,
+) -> Result<serde_json::Value, String> {
     // AIWAH: with speaker labels, the transcript reads "Name: text" and every segment carries
-    // its speaker, so HQ shows who said what.
+    // its speaker and its side (me = microphone, them = call audio), so HQ shows who said what.
     let (transcript, segments): (String, Vec<serde_json::Value>) = match &extras.lines {
         Some(lines) if !lines.is_empty() => {
             let mut text = crate::autorec::speakers::render_paragraphs(lines);
@@ -641,6 +751,7 @@ async fn push_ingest(
                 .map(|l| {
                     let mut v = serde_json::json!({ "text": l.text });
                     if let Some(s) = &l.speaker { v["speaker"] = serde_json::json!(s); }
+                    if let Some(side) = l.side { v["side"] = serde_json::json!(side.as_str()); }
                     if let Some(start) = l.start { v["startMs"] = serde_json::json!((start * 1000.0).round()); }
                     if let Some(end) = l.end { v["endMs"] = serde_json::json!((end * 1000.0).round()); }
                     v
@@ -665,7 +776,7 @@ async fn push_ingest(
     if transcript.trim().is_empty() {
         return Err("Meeting has no transcript text to sync".to_string());
     }
-    let (started_at, ended_at) = meeting.time_range();
+    let (started_at, ended_at) = recording_times(meeting, &extras.keys);
 
     let mut body = serde_json::json!({
         "title": meeting.title(),
@@ -680,8 +791,13 @@ async fn push_ingest(
     let people = extras.people(settings);
     if !people.is_empty() { body["attendees"] = serde_json::json!(people); }
     if let Some(t) = &extras.meeting_type { body["meetingType"] = serde_json::json!(t); }
+    if let Some(id) = &extras.calendar_event_id { body["calendarEventId"] = serde_json::json!(id); }
+    if let Some(u) = &extras.keys.meeting_url { body["meetingUrl"] = serde_json::json!(u); }
+    if let Some(o) = &extras.keys.organizer_email { body["organizerEmail"] = serde_json::json!(o); }
     if let Some(lang) = extras.language.as_deref().filter(|l| !l.is_empty()) {
-        body["language"] = serde_json::json!(if lang == "en" { "en".to_string() } else { sarvam_language_code(lang) });
+        // Sarvam writes Indian-language meetings in English, so the transcript is English.
+        let english = lang == "en" || extras.engine.as_deref() == Some(crate::autorec::router::ENGINE_SARVAM);
+        body["language"] = serde_json::json!(if english { "en".to_string() } else { sarvam_language_code(lang) });
     }
     if let Some(p) = project_id { body["projectId"] = serde_json::json!(p); }
     if let Some(l) = lead_id { body["leadId"] = serde_json::json!(l); }
@@ -689,9 +805,50 @@ async fn push_ingest(
         body["autoLinked"] = serde_json::json!(auto_linked);
     }
 
+    // AIWAH: keys that let HQ recognise the same call recorded by several teammates.
+    if let Some((email, name)) = recorder(settings, extras) {
+        body["recorder"] = serde_json::json!({ "email": email });
+        if let Some(n) = name { body["recorder"]["name"] = serde_json::json!(n); }
+    }
+    if let Some(event_id) = &extras.calendar_event_id {
+        let mut cal = serde_json::json!({ "eventId": event_id });
+        if let Some(v) = &extras.keys.ical_uid { cal["iCalUid"] = serde_json::json!(v); }
+        if let Some(v) = &extras.keys.instance_start { cal["instanceStart"] = serde_json::json!(v); }
+        if let Some(v) = &extras.keys.meeting_url { cal["meetingUrl"] = serde_json::json!(v); }
+        if let Some(v) = &extras.keys.organizer_email { cal["organizerEmail"] = serde_json::json!(v); }
+        body["calendar"] = cal;
+    }
+    let mut conference = serde_json::json!({ "platform": extras.hq_platform });
+    if let Some(code) = &extras.keys.conference_code { conference["code"] = serde_json::json!(code); }
+    body["conference"] = conference;
+    let mut recording = serde_json::json!({
+        "clientMeetingId": extras.client_meeting_id,
+        "startedAt": started_at,
+        "endedAt": ended_at,
+        "clientSentAt": ms_str(now),
+        "private": extras.private,
+    });
+    if let Some(v) = extras.mic_active_pct { recording["micActivePct"] = serde_json::json!(v); }
+    if let Some(v) = extras.sys_active_pct { recording["sysActivePct"] = serde_json::json!(v); }
+    body["recording"] = recording;
+    Ok(body)
+}
+
+async fn push_ingest(
+    settings: &HqSettings,
+    meeting: &LocalMeeting,
+    project_id: Option<&str>,
+    lead_id: Option<&str>,
+    extras: &CallExtras,
+    auto_linked: bool,
+) -> Result<PushOutcome, String> {
+    let body = build_ingest_body(settings, meeting, project_id, lead_id, extras, auto_linked, Utc::now())?;
+    let key = idempotency_key(&extras.client_meeting_id, &body);
+
     let resp = client(Duration::from_secs(60))?
         .post(settings.url("/v1/meetings/ingest"))
         .bearer_auth(settings.api_key.as_deref().unwrap_or_default().trim())
+        .header("Idempotency-Key", key)
         .json(&body)
         .send()
         .await
@@ -700,7 +857,7 @@ async fn push_ingest(
         return Err(error_from_response(resp).await);
     }
     let body: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
-    Ok(PushOutcome::Synced { mode: "ingest", hq_meeting_id: hq_meeting_id_from(&body) })
+    Ok(PushOutcome::Synced { mode: "ingest", hq_meeting_id: hq_meeting_id_from(&body), dedupe: dedupe_from(&body) })
 }
 
 fn find_recording(folder: Option<&str>) -> Option<PathBuf> {
@@ -718,6 +875,56 @@ fn mime_for(path: &Path) -> &'static str {
         Some("webm") => "audio/webm",
         _ => "audio/mp4", // Meetily records AAC in an MP4 container
     }
+}
+
+/// The query of `POST /v1/meetings/upload-recording` (the audio is the body).
+fn build_upload_query(
+    settings: &HqSettings,
+    meeting: &LocalMeeting,
+    language: &str,
+    project_id: Option<&str>,
+    extras: &CallExtras,
+    auto_linked: bool,
+    now: DateTime<Utc>,
+) -> Vec<(&'static str, String)> {
+    let (started_at, ended_at) = recording_times(meeting, &extras.keys);
+    let mut query: Vec<(&'static str, String)> = vec![
+        ("title", meeting.title()),
+        ("language", sarvam_language_code(language)),
+        ("startedAt", started_at.clone()),
+        ("endedAt", ended_at.clone()),
+        ("source", "aiwah-minutes-desktop".to_string()),
+    ];
+    if let Some(p) = project_id {
+        query.push(("projectId", p.to_string()));
+        query.push(("autoLinked", auto_linked.to_string()));
+    }
+    query.push(("platform", extras.hq_platform.to_string()));
+    if let Some(t) = &extras.meeting_type { query.push(("meetingType", t.clone())); }
+    if let Some(id) = &extras.calendar_event_id { query.push(("calendarEventId", id.clone())); }
+    if let Some(u) = &extras.keys.meeting_url { query.push(("meetingUrl", u.clone())); }
+    if let Some(o) = &extras.keys.organizer_email { query.push(("organizerEmail", o.clone())); }
+    let people = extras.people(settings);
+    if !people.is_empty() { query.push(("attendees", serde_json::json!(people).to_string())); }
+
+    // AIWAH: keys that let HQ recognise the same call recorded by several teammates.
+    if let Some((email, name)) = recorder(settings, extras) {
+        query.push(("recorderEmail", email));
+        if let Some(n) = name { query.push(("recorderName", n)); }
+    }
+    if extras.calendar_event_id.is_some() {
+        if let Some(v) = &extras.keys.ical_uid { query.push(("iCalUid", v.clone())); }
+        if let Some(v) = &extras.keys.instance_start { query.push(("instanceStart", v.clone())); }
+    }
+    if let Some(c) = &extras.keys.conference_code { query.push(("conferenceCode", c.clone())); }
+    query.push(("clientMeetingId", extras.client_meeting_id.clone()));
+    query.push(("recordingStartedAt", started_at));
+    query.push(("recordingEndedAt", ended_at));
+    query.push(("clientSentAt", ms_str(now)));
+    if let Some(v) = extras.mic_active_pct { query.push(("micActivePct", v.to_string())); }
+    if let Some(v) = extras.sys_active_pct { query.push(("sysActivePct", v.to_string())); }
+    query.push(("private", extras.private.to_string()));
+    query
 }
 
 async fn push_upload(
@@ -739,22 +946,7 @@ async fn push_upload(
     let bytes = tokio::fs::read(recording).await.map_err(|e| format!("Recording not readable: {}", e))?;
 
     // Contract (HQ): raw audio body with an audio/* Content-Type; metadata in the query.
-    let (started_at, ended_at) = meeting.time_range();
-    let mut query: Vec<(&str, String)> = vec![
-        ("title", meeting.title()),
-        ("language", sarvam_language_code(language)),
-        ("startedAt", started_at),
-        ("endedAt", ended_at),
-        ("source", "aiwah-minutes-desktop".to_string()),
-    ];
-    if let Some(p) = project_id {
-        query.push(("projectId", p.to_string()));
-        query.push(("autoLinked", auto_linked.to_string()));
-    }
-    query.push(("platform", extras.hq_platform.to_string()));
-    if let Some(t) = &extras.meeting_type { query.push(("meetingType", t.clone())); }
-    let people = extras.people(settings);
-    if !people.is_empty() { query.push(("attendees", serde_json::json!(people).to_string())); }
+    let query = build_upload_query(settings, meeting, language, project_id, extras, auto_linked, Utc::now());
 
     let resp = client(Duration::from_secs(30 * 60))?
         .post(settings.url("/v1/meetings/upload-recording"))
@@ -772,7 +964,7 @@ async fn push_upload(
         return Err(error_from_response(resp).await);
     }
     let body: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
-    Ok(PushOutcome::Synced { mode: "upload", hq_meeting_id: hq_meeting_id_from(&body) })
+    Ok(PushOutcome::Synced { mode: "upload", hq_meeting_id: hq_meeting_id_from(&body), dedupe: dedupe_from(&body) })
 }
 
 /// Push one queued meeting. Returns the new status.
@@ -800,7 +992,7 @@ pub async fn process_meeting<R: Runtime>(app: &AppHandle<R>, pool: &SqlitePool, 
     };
     // AIWAH: platform, Google account, calendar guests, speaker labels and transcript language;
     // auto-link to an HQ lead/project when the user did not pick one.
-    let extras = CallExtras::load(pool, meeting_id).await;
+    let extras = CallExtras::load(pool, meeting_id, &meeting).await;
     let (mut project_id, mut lead_id) = (record.project_id.clone(), record.lead_id.clone());
     let mut auto_linked = false;
     if project_id.is_none() && lead_id.is_none() {
@@ -814,12 +1006,12 @@ pub async fn process_meeting<R: Runtime>(app: &AppHandle<R>, pool: &SqlitePool, 
     }
     let project_id = project_id.or_else(|| settings.default_project_id.clone());
     let language = extras.language.clone().or_else(|| record.language.clone());
-    // Indian-language meetings already transcribed on this device by IndicConformer go in like
-    // English ones (transcript + speakers + audio). Only when the Indic model is missing does
-    // HQ transcribe the recording itself with Sarvam.
-    let transcribed_on_device_indic = extras.engine.as_deref() == Some(crate::autorec::router::ENGINE_INDIC);
+    // Every meeting is transcribed by the app after the call (Cohere, or Sarvam for Indian
+    // languages, in English), so it goes in as a transcript with speakers and audio. Only a
+    // meeting from before that (no engine recorded) in an Indian language is transcribed by HQ.
+    let transcribed_by_app = extras.engine.is_some();
 
-    let outcome = if is_indic_language(language.as_deref()) && !transcribed_on_device_indic {
+    let outcome = if is_indic_language(language.as_deref()) && !transcribed_by_app {
         match find_recording(meeting.folder_path.as_deref()) {
             Some(recording) => {
                 let lang = language.as_deref().unwrap_or("ml");
@@ -841,9 +1033,22 @@ pub async fn process_meeting<R: Runtime>(app: &AppHandle<R>, pool: &SqlitePool, 
     };
 
     match outcome {
-        Ok(PushOutcome::Synced { mode, hq_meeting_id }) => {
+        Ok(PushOutcome::Synced { mode, hq_meeting_id, dedupe }) => {
             mark(pool, meeting_id, "synced", Some(mode), hq_meeting_id.as_deref(), None, true).await?;
-            log::info!("Meeting synced to HQ (mode={})", mode);
+            log::info!("Meeting synced to HQ (mode={}, joined a teammate's meeting={:?})", mode, dedupe.matched);
+            // AIWAH: remember whether HQ joined this recording to a teammate's meeting.
+            if let Err(e) = crate::autorec::meta::save_hq_result(
+                pool,
+                meeting_id,
+                dedupe.recording_id.as_deref(),
+                dedupe.matched,
+                dedupe.recordings_count,
+                dedupe.match_method.as_deref(),
+            )
+            .await
+            {
+                log::warn!("Could not save HQ's answer about duplicate recordings: {}", e);
+            }
             // The upload route already stored the audio in HQ; after an ingest, attach it now.
             let audio_done = if mode == "upload" {
                 set_audio_status(pool, meeting_id, "attached").await;
@@ -905,7 +1110,7 @@ enum AttachOutcome {
 
 /// `PUT /v1/meetings/:id/recording`: raw audio body; stores the audio on the HQ meeting
 /// without re-transcribing it.
-async fn push_recording(settings: &HqSettings, hq_meeting_id: &str, recording: &Path, duration_secs: Option<f64>) -> Result<AttachOutcome, String> {
+async fn push_recording(settings: &HqSettings, hq_meeting_id: &str, hq_recording_id: Option<&str>, recording: &Path, duration_secs: Option<f64>) -> Result<AttachOutcome, String> {
     let size = tokio::fs::metadata(recording).await.map_err(|e| format!("Recording not readable: {}", e))?.len();
     if size == 0 {
         return Ok(AttachOutcome::NoRecording);
@@ -917,6 +1122,10 @@ async fn push_recording(settings: &HqSettings, hq_meeting_id: &str, recording: &
     let mut query: Vec<(&str, String)> = Vec::new();
     if let Some(d) = duration_secs.filter(|d| *d > 0.0) {
         query.push(("durationSeconds", (d.round() as i64).to_string()));
+    }
+    // AIWAH: in a meeting several teammates recorded, each recording keeps its own audio.
+    if let Some(r) = hq_recording_id.filter(|r| !r.is_empty()) {
+        query.push(("recordingId", r.to_string()));
     }
     let resp = client(Duration::from_secs(30 * 60))?
         .put(settings.url(&format!("/v1/meetings/{}/recording", hq_meeting_id)))
@@ -952,7 +1161,8 @@ async fn attach_recording(pool: &SqlitePool, settings: &HqSettings, meeting_id: 
         .bind(meeting_id)
         .execute(pool)
         .await;
-    match push_recording(settings, &hq_id, &recording, Some(meeting.duration_seconds())).await {
+    let hq_recording_id = crate::autorec::meta::get_hq_call_state(pool, meeting_id).await.hq_recording_id;
+    match push_recording(settings, &hq_id, hq_recording_id.as_deref(), &recording, Some(meeting.duration_seconds())).await {
         Ok(AttachOutcome::Attached) => {
             log::info!("Recording attached to the HQ meeting");
             set_audio_status(pool, meeting_id, "attached").await;
@@ -1014,7 +1224,33 @@ pub async fn process_pending<R: Runtime>(app: &AppHandle<R>, pool: &SqlitePool) 
 
 // ── Hooks ──────────────────────────────────────────────────────────────────────
 
+/// The me/them loudness timelines of the last few recordings, kept so a Retry in the same
+/// session still labels who spoke (the timeline is only collected while recording).
+static TIMELINES: std::sync::Mutex<Vec<(String, Vec<crate::autorec::speakers::Window>)>> = std::sync::Mutex::new(Vec::new());
+
+fn remember_timeline(meeting_id: &str, timeline: &[crate::autorec::speakers::Window]) {
+    if let Ok(mut t) = TIMELINES.lock() {
+        t.retain(|(id, _)| id != meeting_id);
+        t.push((meeting_id.to_string(), timeline.to_vec()));
+        if t.len() > 4 {
+            t.remove(0);
+        }
+    }
+}
+
+fn recall_timeline(meeting_id: &str) -> Vec<crate::autorec::speakers::Window> {
+    TIMELINES
+        .lock()
+        .ok()
+        .and_then(|t| t.iter().find(|(id, _)| id == meeting_id).map(|(_, w)| w.clone()))
+        .unwrap_or_default()
+}
+
 /// AIWAH hook: called right after a meeting is saved. Never fails the save.
+///
+/// Nothing is transcribed during a call. From here, in the background and whether or not the
+/// meeting page is open: transcribe the saved audio, label who spoke, write the summary, then
+/// queue the meeting for HQ.
 pub fn on_meeting_saved<R: Runtime>(app: &AppHandle<R>, meeting_id: &str) {
     let app = app.clone();
     let meeting_id = meeting_id.to_string();
@@ -1022,7 +1258,9 @@ pub fn on_meeting_saved<R: Runtime>(app: &AppHandle<R>, meeting_id: &str) {
     // AIWAH: the me/them loudness timeline of the recording that just ended, and a "pending"
     // routing state the meeting page can see before the async work below starts.
     let timeline = crate::autorec::speakers::take();
+    let span = crate::autorec::meta::take_span();
     log::info!("Recording levels: {}", crate::autorec::speakers::levels_summary(&timeline));
+    remember_timeline(&meeting_id, &timeline);
     crate::autorec::router::begin(&app, &meeting_id);
     tauri::async_runtime::spawn(async move {
         let Some(state) = app.try_state::<AppState>() else { return };
@@ -1032,11 +1270,7 @@ pub fn on_meeting_saved<R: Runtime>(app: &AppHandle<R>, meeting_id: &str) {
             .await
             .0
             .or(load_settings(&pool).await.ok().and_then(|s| s.user_email));
-        crate::autorec::meta::persist_for_meeting(&pool, &meeting_id, self_email.as_deref()).await;
-        // AIWAH: English stays with the live Parakeet transcript; an Indian language is
-        // re-transcribed by IndicConformer first. Then label who spoke each final line.
-        crate::autorec::router::run(&app, &pool, &meeting_id).await;
-        crate::autorec::speakers::persist_for_meeting(&pool, &meeting_id, &timeline).await;
+        crate::autorec::meta::persist_for_meeting(&pool, &meeting_id, self_email.as_deref(), span).await;
         let title: Option<String> = sqlx::query_as::<_, (String,)>("SELECT title FROM meetings WHERE id = ?")
             .bind(&meeting_id)
             .fetch_optional(&pool)
@@ -1045,17 +1279,61 @@ pub fn on_meeting_saved<R: Runtime>(app: &AppHandle<R>, meeting_id: &str) {
             .flatten()
             .map(|(t,)| t);
         crate::autorec::watcher::on_meeting_saved(&app, &meeting_id, title);
-        if let Err(e) = enqueue(&pool, &meeting_id, language, None, None, false).await {
-            log::warn!("Could not queue meeting for HQ sync: {}", e);
-            return;
-        }
-        match load_settings(&pool).await {
-            Ok(s) if s.is_configured() && s.auto_sync => {
-                let _ = process_meeting(&app, &pool, &meeting_id).await;
-            }
-            _ => emit(&app, &meeting_id, "pending", None, None),
-        }
+        finish_saved_meeting(&app, &pool, &meeting_id, timeline, language).await;
     });
+}
+
+/// Transcribe a meeting's saved audio again after a failure; summary and HQ sync follow.
+pub fn retry_transcription<R: Runtime>(app: &AppHandle<R>, meeting_id: &str) {
+    let app = app.clone();
+    let meeting_id = meeting_id.to_string();
+    let language = crate::get_language_preference_internal();
+    crate::autorec::router::begin(&app, &meeting_id);
+    tauri::async_runtime::spawn(async move {
+        let Some(state) = app.try_state::<AppState>() else { return };
+        let pool = state.db_manager.pool().clone();
+        let timeline = recall_timeline(&meeting_id);
+        finish_saved_meeting(&app, &pool, &meeting_id, timeline, language).await;
+    });
+}
+
+/// The after-call chain: transcript, speaker labels, summary, HQ. On a failed transcript it
+/// stops (audio kept, the meeting page shows the error and Retry); the HQ sync waits for a
+/// transcript, so nothing empty is sent.
+async fn finish_saved_meeting<R: Runtime>(
+    app: &AppHandle<R>,
+    pool: &SqlitePool,
+    meeting_id: &str,
+    timeline: Vec<crate::autorec::speakers::Window>,
+    language: Option<String>,
+) {
+    let transcribed = match crate::autorec::router::transcribe(app, pool, meeting_id, timeline.clone()).await {
+        Ok(t) => t,
+        Err(_) => return,
+    };
+    if !transcribed.empty {
+        crate::autorec::speakers::persist_for_meeting(pool, meeting_id, &timeline).await;
+        // Started before the page is told "done", so it finds the summary already running.
+        if crate::autorec::settings::load_cached(pool).await.auto_summary {
+            if let Err(e) = crate::summary::commands::start_auto_summary(app.clone(), pool, meeting_id).await {
+                log::warn!("Could not start the summary after the call: {}", e);
+            }
+        }
+    }
+    crate::autorec::router::complete(app, pool, meeting_id, &transcribed).await;
+    if transcribed.empty {
+        return;
+    }
+    if let Err(e) = enqueue(pool, meeting_id, language, None, None, false).await {
+        log::warn!("Could not queue meeting for HQ sync: {}", e);
+        return;
+    }
+    match load_settings(pool).await {
+        Ok(s) if s.is_configured() && s.auto_sync => {
+            let _ = process_meeting(app, pool, meeting_id).await;
+        }
+        _ => emit(app, meeting_id, "pending", None, None),
+    }
 }
 
 /// Background retry loop for queued meetings (offline / HQ down / key missing).
@@ -1102,5 +1380,229 @@ mod tests {
         assert_eq!(hq_meeting_id_from(&serde_json::json!({"meetingId": "m1"})).as_deref(), Some("m1"));
         assert_eq!(hq_meeting_id_from(&serde_json::json!({"data": {"meetingId": "m2"}})).as_deref(), Some("m2"));
         assert_eq!(hq_meeting_id_from(&serde_json::json!({})), None);
+    }
+
+    // ── Duplicate-recording keys ────────────────────────────────────────────────
+
+    use crate::autorec::meta::CallKeys;
+    use crate::autorec::speakers::{Line, Side};
+    use chrono::TimeZone;
+
+    fn line(id: &str, speaker: &str, side: Option<Side>, text: &str, start: f64, end: f64) -> Line {
+        Line { id: id.into(), speaker: Some(speaker.into()), side, text: text.into(), start: Some(start), end: Some(end) }
+    }
+
+    fn meeting() -> LocalMeeting {
+        LocalMeeting {
+            title: "Weekly sync".into(),
+            created_at: Utc.with_ymd_and_hms(2026, 12, 14, 8, 55, 0).unwrap(),
+            folder_path: None,
+            segments: vec![LocalSegment { text: "Hello there.".into(), start: Some(0.0), end: Some(1.2) }],
+        }
+    }
+
+    fn extras() -> CallExtras {
+        CallExtras {
+            hq_platform: "GOOGLE_MEET",
+            attendees: vec![("anil@acme.com".into(), Some("Anil Kumar".into()))],
+            me: (Some("teja@aiwahlabs.com".into()), Some("Teja Matta".into())),
+            meeting_type: Some("client".into()),
+            lines: Some(vec![
+                line("1", "Teja Matta", Some(Side::Me), "Hello there.", 0.0, 1.2),
+                line("2", "Anil Kumar", Some(Side::Them), "Hi Teja.", 1.5, 2.5),
+                line("3", "Anil Kumar", None, "(noise)", 3.0, 3.5),
+            ]),
+            language: Some("en".into()),
+            engine: Some("cohere".into()),
+            calendar_event_id: Some("abc123_20261214T083000Z".into()),
+            client_meeting_id: "meeting-1234".into(),
+            keys: CallKeys {
+                ical_uid: Some("abc123@google.com".into()),
+                instance_start: Some("2026-12-14T08:30:00Z".into()),
+                conference_code: Some("abc-defg-hij".into()),
+                meeting_url: Some("https://meet.google.com/abc-defg-hij".into()),
+                organizer_email: Some("x@aiwahlabs.com".into()),
+                recording_started_at: Some("2026-12-14T08:31:06.120Z".into()),
+                recording_ended_at: Some("2026-12-14T08:54:26.900Z".into()),
+            },
+            private: false,
+            mic_active_pct: Some(0.42),
+            sys_active_pct: Some(0.55),
+        }
+    }
+
+    fn settings() -> HqSettings {
+        HqSettings { api_key: Some("k".into()), ..HqSettings::default() }
+    }
+
+    fn sent_at() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 14, 9, 1, 0).unwrap()
+    }
+
+    #[test]
+    fn ingest_body_has_the_new_keys() {
+        let body = build_ingest_body(&settings(), &meeting(), Some("p1"), None, &extras(), true, sent_at()).unwrap();
+        assert_eq!(body["recorder"], serde_json::json!({ "email": "teja@aiwahlabs.com", "name": "Teja Matta" }));
+        assert_eq!(
+            body["calendar"],
+            serde_json::json!({
+                "eventId": "abc123_20261214T083000Z",
+                "iCalUid": "abc123@google.com",
+                "instanceStart": "2026-12-14T08:30:00Z",
+                "meetingUrl": "https://meet.google.com/abc-defg-hij",
+                "organizerEmail": "x@aiwahlabs.com",
+            })
+        );
+        assert_eq!(body["conference"], serde_json::json!({ "platform": "GOOGLE_MEET", "code": "abc-defg-hij" }));
+        assert_eq!(
+            body["recording"],
+            serde_json::json!({
+                "clientMeetingId": "meeting-1234",
+                "startedAt": "2026-12-14T08:31:06.120Z",
+                "endedAt": "2026-12-14T08:54:26.900Z",
+                "clientSentAt": "2026-12-14T09:01:00.000Z",
+                "micActivePct": 0.42,
+                "sysActivePct": 0.55,
+                "private": false,
+            })
+        );
+    }
+
+    #[test]
+    fn ingest_body_keeps_the_old_fields() {
+        let body = build_ingest_body(&settings(), &meeting(), Some("p1"), None, &extras(), true, sent_at()).unwrap();
+        assert_eq!(body["title"], "Weekly sync");
+        assert_eq!(body["transcript"], "Teja Matta: Hello there.\nAnil Kumar: Hi Teja. (noise)");
+        assert_eq!(body["platform"], "GOOGLE_MEET");
+        assert_eq!(body["source"], "aiwah-minutes-desktop");
+        assert_eq!(body["transcriptionEngine"], "ON_DEVICE");
+        assert_eq!(body["meetingType"], "client");
+        assert_eq!(body["calendarEventId"], "abc123_20261214T083000Z");
+        assert_eq!(body["meetingUrl"], "https://meet.google.com/abc-defg-hij");
+        assert_eq!(body["organizerEmail"], "x@aiwahlabs.com");
+        assert_eq!(body["language"], "en");
+        assert_eq!(body["projectId"], "p1");
+        assert_eq!(body["autoLinked"], true);
+        assert_eq!(body["startedAt"], "2026-12-14T08:31:06.120Z");
+        assert_eq!(body["endedAt"], "2026-12-14T08:54:26.900Z");
+        assert_eq!(body["attendees"][0]["email"], "teja@aiwahlabs.com");
+        assert_eq!(body["attendees"][1]["email"], "anil@acme.com");
+    }
+
+    #[test]
+    fn segments_carry_the_side() {
+        let body = build_ingest_body(&settings(), &meeting(), None, None, &extras(), false, sent_at()).unwrap();
+        let segs = body["segments"].as_array().unwrap();
+        assert_eq!(segs.len(), 3);
+        assert_eq!(segs[0], serde_json::json!({ "text": "Hello there.", "speaker": "Teja Matta", "side": "me", "startMs": 0.0, "endMs": 1200.0 }));
+        assert_eq!(segs[1]["side"], "them");
+        assert_eq!(segs[1]["startMs"], 1500.0);
+        // A line whose side is unknown has no side.
+        assert!(segs[2].get("side").is_none());
+        assert!(body.get("projectId").is_none() && body.get("autoLinked").is_none());
+    }
+
+    #[test]
+    fn unlabelled_meeting_sends_no_sides_and_omits_unknown_keys() {
+        let mut e = extras();
+        e.lines = None;
+        e.calendar_event_id = None;
+        e.keys = CallKeys::default();
+        e.mic_active_pct = None;
+        e.sys_active_pct = None;
+        e.private = true;
+        let body = build_ingest_body(&settings(), &meeting(), None, None, &e, false, sent_at()).unwrap();
+        assert_eq!(body["transcript"], "Hello there.");
+        assert!(body["segments"][0].get("side").is_none());
+        assert!(body.get("calendar").is_none() && body.get("meetingUrl").is_none());
+        // No room known: the platform alone.
+        assert_eq!(body["conference"], serde_json::json!({ "platform": "GOOGLE_MEET" }));
+        // Times fall back to the saved time minus the transcript length.
+        assert_eq!(body["recording"]["endedAt"], "2026-12-14T08:55:00.000Z");
+        assert_eq!(body["recording"]["startedAt"], "2026-12-14T08:54:58.800Z");
+        assert!(body["recording"].get("micActivePct").is_none() && body["recording"].get("sysActivePct").is_none());
+        assert_eq!(body["recording"]["private"], true);
+    }
+
+    #[test]
+    fn recorder_falls_back_to_the_hq_user() {
+        let mut e = extras();
+        e.me = (None, None);
+        let s = HqSettings { user_email: Some("hq@aiwahlabs.com".into()), user_name: Some("HQ User".into()), ..settings() };
+        let body = build_ingest_body(&s, &meeting(), None, None, &e, false, sent_at()).unwrap();
+        assert_eq!(body["recorder"], serde_json::json!({ "email": "hq@aiwahlabs.com", "name": "HQ User" }));
+        let none = build_ingest_body(&settings(), &meeting(), None, None, &e, false, sent_at()).unwrap();
+        assert!(none.get("recorder").is_none());
+    }
+
+    #[test]
+    fn empty_transcript_is_not_sent() {
+        let mut m = meeting();
+        m.segments.clear();
+        let mut e = extras();
+        e.lines = None;
+        assert!(build_ingest_body(&settings(), &m, None, None, &e, false, sent_at()).is_err());
+    }
+
+    #[test]
+    fn idempotency_key_format() {
+        let body = build_ingest_body(&settings(), &meeting(), None, None, &extras(), false, sent_at()).unwrap();
+        let k = idempotency_key("m", &body);
+        let hex = k.strip_prefix("minutes-m-").unwrap();
+        assert_eq!(hex.len(), 12);
+        assert!(hex.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        // Sent again later: the same key.
+        let later = build_ingest_body(&settings(), &meeting(), None, None, &extras(), false, sent_at() + chrono::Duration::minutes(5)).unwrap();
+        assert_eq!(idempotency_key("m", &later), k);
+        // New text, or made private: a new key, so HQ sees the change.
+        let mut changed = body.clone();
+        changed["transcript"] = serde_json::json!("other words");
+        assert_ne!(idempotency_key("m", &changed), k);
+        let mut e = extras();
+        e.private = true;
+        let private = build_ingest_body(&settings(), &meeting(), None, None, &e, false, sent_at()).unwrap();
+        assert_ne!(idempotency_key("m", &private), k);
+    }
+
+    #[test]
+    fn upload_query_is_flat() {
+        let q: std::collections::HashMap<&str, String> =
+            build_upload_query(&settings(), &meeting(), "ml", None, &extras(), false, sent_at()).into_iter().collect();
+        assert_eq!(q["recorderEmail"], "teja@aiwahlabs.com");
+        assert_eq!(q["recorderName"], "Teja Matta");
+        assert_eq!(q["iCalUid"], "abc123@google.com");
+        assert_eq!(q["instanceStart"], "2026-12-14T08:30:00Z");
+        assert_eq!(q["conferenceCode"], "abc-defg-hij");
+        assert_eq!(q["clientMeetingId"], "meeting-1234");
+        assert_eq!(q["recordingStartedAt"], "2026-12-14T08:31:06.120Z");
+        assert_eq!(q["recordingEndedAt"], "2026-12-14T08:54:26.900Z");
+        assert_eq!(q["clientSentAt"], "2026-12-14T09:01:00.000Z");
+        assert_eq!(q["micActivePct"], "0.42");
+        assert_eq!(q["sysActivePct"], "0.55");
+        assert_eq!(q["private"], "false");
+        // Existing parameters stay.
+        assert_eq!(q["calendarEventId"], "abc123_20261214T083000Z");
+        assert_eq!(q["meetingUrl"], "https://meet.google.com/abc-defg-hij");
+        assert_eq!(q["organizerEmail"], "x@aiwahlabs.com");
+        assert_eq!(q["platform"], "GOOGLE_MEET");
+        assert_eq!(q["language"], "ml-IN");
+        assert_eq!(q["source"], "aiwah-minutes-desktop");
+    }
+
+    #[test]
+    fn hq_answer_about_duplicates() {
+        let d = dedupe_from(&serde_json::json!({
+            "meetingId": "cm1", "status": "TRANSCRIBING", "queued": true,
+            "recordingId": "cmr", "matched": true, "matchMethod": "conference",
+            "matchScore": 0.97, "recordingsCount": 2, "isPrimary": false
+        }));
+        assert_eq!(
+            d,
+            Dedupe { recording_id: Some("cmr".into()), matched: Some(true), recordings_count: Some(2), match_method: Some("conference".into()) }
+        );
+        // An older server says none of it; a null method is no method.
+        assert_eq!(dedupe_from(&serde_json::json!({ "meetingId": "cm1", "status": "TRANSCRIBING" })), Dedupe::default());
+        let unmatched = dedupe_from(&serde_json::json!({ "matched": false, "matchMethod": null, "recordingsCount": 1 }));
+        assert_eq!((unmatched.matched, unmatched.match_method, unmatched.recordings_count), (Some(false), None, Some(1)));
     }
 }

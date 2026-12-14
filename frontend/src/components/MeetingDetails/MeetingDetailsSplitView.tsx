@@ -3,10 +3,11 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { FileText, Sparkles } from 'lucide-react';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui-legacy/tabs';
-const STORAGE_KEY = 'meetily.meetingDetails.transcriptPaneRatio';
-const DEFAULT_RATIO = 0.3;
+// AIWAH: transcript share of the width. Draggable and remembered; double-click resets it.
+const STORAGE_KEY = 'aiwah.meetingDetails.transcriptPaneRatio';
+const DEFAULT_RATIO = 0.5;
 const MIN_RATIO = 0.3;
-const MAX_RATIO = 0.5;
+const MAX_RATIO = 0.7;
 
 const TABS = [
   { value: 'transcript' as const, label: 'Transcript', icon: FileText },
@@ -39,6 +40,8 @@ interface MeetingDetailsSplitViewProps {
   summary: ReactNode;
   activeTab: MeetingDetailsTab;
   onTabChange: (tab: MeetingDetailsTab) => void;
+  /** AIWAH: show the transcript full width and hide the summary (wide screens). */
+  focusTranscript?: boolean;
 }
 
 export function MeetingDetailsSplitView({
@@ -46,6 +49,7 @@ export function MeetingDetailsSplitView({
   summary,
   activeTab,
   onTabChange,
+  focusTranscript = false,
 }: MeetingDetailsSplitViewProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [ratio, setRatio] = useState(DEFAULT_RATIO);
@@ -133,7 +137,7 @@ export function MeetingDetailsSplitView({
       <div
         ref={containerRef}
         className="flex flex-1 min-h-0 min-w-0 flex-col md:flex-row"
-        style={{ '--transcript-pane-width': `${ratio * 100}%` } as CSSProperties}
+        style={{ '--transcript-pane-width': focusTranscript ? '100%' : `${ratio * 100}%` } as CSSProperties}
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}
         onPointerCancel={onPointerUp}
@@ -155,8 +159,12 @@ export function MeetingDetailsSplitView({
           aria-valuetext={`Transcript panel ${Math.round(ratio * 100)} percent`}
           aria-label="Resize transcript and summary"
           tabIndex={0}
-          className="group relative z-10 hidden w-2 flex-shrink-0 cursor-col-resize items-stretch justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-inset md:flex"
+          className={`group relative z-10 hidden w-2 flex-shrink-0 cursor-col-resize items-stretch justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-inset ${focusTranscript ? 'md:hidden' : 'md:flex'}`}
           onPointerDown={onPointerDown}
+          onDoubleClick={() => {
+            setRatio(DEFAULT_RATIO);
+            writeStoredRatio(DEFAULT_RATIO);
+          }}
           onKeyDown={onSeparatorKeyDown}
         >
           <div className="h-full w-px bg-gray-200 transition-[width,background-color] duration-150 ease-out group-hover:w-1 group-hover:bg-blue-400 group-active:w-1 group-active:bg-blue-500" />
@@ -164,7 +172,7 @@ export function MeetingDetailsSplitView({
         <TabsContent
           value="summary"
           forceMount
-          className="mt-0 flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden data-[state=inactive]:hidden md:data-[state=inactive]:flex"
+          className={`mt-0 flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden data-[state=inactive]:hidden md:data-[state=inactive]:flex ${focusTranscript ? 'md:hidden!' : ''}`}
           {...summaryPanelProps}
         >
           {summary}

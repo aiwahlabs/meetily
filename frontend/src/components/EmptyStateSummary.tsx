@@ -15,6 +15,8 @@ interface EmptyStateSummaryProps {
   hasModel: boolean;
   isGenerating?: boolean;
   error?: string | null;
+  /** AIWAH: no transcript yet (still transcribing, or it failed), so nothing to summarise. */
+  waitingForTranscript?: boolean;
 }
 
 export function EmptyStateSummary({
@@ -22,7 +24,17 @@ export function EmptyStateSummary({
   hasModel,
   isGenerating = false,
   error = null,
+  waitingForTranscript = false,
 }: EmptyStateSummaryProps) {
+  if (waitingForTranscript) {
+    return (
+      <div className="flex flex-col items-center justify-center h-full p-8 text-center">
+        <FileQuestion className="w-12 h-12 text-gray-300 mb-3" />
+        <h3 className="text-sm font-medium text-gray-700">No summary yet</h3>
+        <p className="text-xs text-gray-500 mt-1">It is written once the transcript is ready.</p>
+      </div>
+    );
+  }
   return (
     <motion.div
       initial={{ opacity: 0, scale: 0.95 }}

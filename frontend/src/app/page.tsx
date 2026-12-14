@@ -10,7 +10,7 @@ import { useConfig } from '@/contexts/ConfigContext';
 import { StatusOverlays } from '@/app/_components/StatusOverlays';
 import Analytics from '@/lib/analytics';
 import { SettingsModals } from './_components/SettingsModal';
-import { TranscriptPanel } from './_components/TranscriptPanel';
+import { RecordingPanel } from './_components/RecordingPanel';
 import { useModalState } from '@/hooks/useModalState';
 import { useRecordingStateSync } from '@/hooks/useRecordingStateSync';
 import { useRecordingStart } from '@/hooks/useRecordingStart';
@@ -231,11 +231,7 @@ export default function Home() {
             />
           </div>
         ) : (
-          <TranscriptPanel
-            isProcessingStop={isProcessingStop}
-            isStopping={isStopping}
-            showModal={showModal}
-          />
+          <RecordingPanel isFinishing={isProcessingStop || isStopping || isSaving} />
         )}
 
         {/* Recording controls - only show when permissions are granted or already recording and not showing status messages */}

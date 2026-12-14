@@ -38,12 +38,18 @@ pub const FLOATING_LABEL: &str = "floating";
 pub const STATE_EVENT: &str = "aiwah-floating-state";
 
 const POLL: Duration = Duration::from_secs(2);
+/// Checked faster while recording, so a call that ended is noticed within a few seconds.
+const POLL_RECORDING: Duration = Duration::from_secs(1);
 const CALENDAR_REFRESH: Duration = Duration::from_secs(300);
-const AUTO_STOP_GRACE: Duration = Duration::from_secs(20);
-/// Auto-stop after this much silence on both sides: a calendar meeting past its end time…
+/// A call that is gone this long ends the recording (rides over a brief capture restart, e.g.
+/// headphones switched).
+const STOP_DEBOUNCE: Duration = Duration::from_millis(2500);
+/// Silence is only a safety net for recordings with no call app to follow (started by hand, a
+/// calendar "Join & record" with no call seen, macOS). Auto-stop after this much silence on both
+/// sides: a calendar meeting past its end time…
 const SILENT_AFTER_EVENT_END_SECS: u64 = 120;
-/// …a recording of a detected call (the call app's state is unknown, e.g. on macOS)…
-const SILENT_CALL_SECS: u64 = 300;
+/// …a call recording whose app cannot be followed (macOS)…
+const SILENT_UNTRACKED_CALL_SECS: u64 = 300;
 /// …or a recording started by hand with no call detected (in-person meetings pause longer).
 const SILENT_MANUAL_SECS: u64 = 900;
 const START_TIMEOUT: Duration = Duration::from_secs(30);
@@ -119,6 +125,10 @@ fn remember_meet_tabs(candidates: &mut [DetectedCall], active: &HashSet<String>)
     let seen = g.get_or_insert_with(Default::default);
     seen.retain(|app, _| active.contains(app));
     for c in candidates.iter_mut() {
+        // Tabs read through UI Automation are the truth; the memory is only for when they cannot be read.
+        if c.tabs_checked {
+            continue;
+        }
         match (c.platform, c.window_title.clone()) {
             (CallPlatform::GoogleMeet, Some(title)) => {
                 seen.insert(c.app_id.clone(), title);
@@ -475,8 +485,15 @@ fn event_platform(event: Option<&CalendarEvent>) -> Option<CallPlatform> {
     event.and_then(|e| e.meeting_url.as_deref()).and_then(platform::platform_from_url)
 }
 
+/// AIWAH: the Meet code the call's browser tab shows (the room really joined), if any.
+fn tab_code(call: Option<&DetectedCall>) -> Option<String> {
+    call.filter(|c| c.platform == CallPlatform::GoogleMeet)
+        .and_then(|c| c.window_title.as_deref())
+        .and_then(platform::meet_code)
+}
+
 fn ctx_for(prompt: &Prompt, source: &'static str) -> RecordingContext {
-    RecordingContext {
+    let mut ctx = RecordingContext {
         platform: prompt.platform,
         app_name: prompt.call.as_ref().map(|c| c.app_name.clone()),
         app_id: prompt.call.as_ref().map(|c| c.app_id.clone()),
@@ -484,7 +501,10 @@ fn ctx_for(prompt: &Prompt, source: &'static str) -> RecordingContext {
         event: prompt.event.clone(),
         title: prompt.event.as_ref().map(|e| e.title.clone()),
         started_at: Utc::now(),
-    }
+        conference_code: None,
+    };
+    ctx.apply_conference(tab_code(prompt.call.as_ref()));
+    ctx
 }
 
 fn manual_ctx() -> RecordingContext {
@@ -496,6 +516,7 @@ fn manual_ctx() -> RecordingContext {
         event: None,
         title: None,
         started_at: Utc::now(),
+        conference_code: None,
     }
 }
 
@@ -663,6 +684,27 @@ fn event_near<'a>(events: &'a [CalendarEvent], now: DateTime<Utc>, s: &AutoRecSe
         .min_by_key(|e| (e.start - now).num_seconds().abs())
 }
 
+/// AIWAH: the calendar event of this call: the one whose Meet link has the call's Meet code, else
+/// the nearest event in time unless that event links a different Meet (an unscheduled call).
+fn event_for_call<'a>(
+    events: &'a [CalendarEvent],
+    call: Option<&DetectedCall>,
+    now: DateTime<Utc>,
+    s: &AutoRecSettings,
+) -> Option<&'a CalendarEvent> {
+    let near = event_near(events, now, s);
+    let Some(code) = call.and_then(|c| c.window_title.as_deref()).and_then(platform::meet_code) else {
+        return near;
+    };
+    let slack = chrono::Duration::minutes(30);
+    let link_code = |e: &CalendarEvent| e.meeting_url.as_deref().and_then(platform::meet_code);
+    events
+        .iter()
+        .filter(|e| e.start - slack <= now && now <= e.end + slack && !s.is_title_excluded(&e.title))
+        .find(|e| link_code(e).as_deref() == Some(code.as_str()))
+        .or_else(|| near.filter(|e| link_code(e).map(|c| c == code).unwrap_or(true)))
+}
+
 /// True when a calendar event happening now has a title with an excluded word (so a Meet call
 /// during "Doctor appointment" is never recorded on its own).
 fn excluded_event_now(events: &[CalendarEvent], now: DateTime<Utc>, s: &AutoRecSettings) -> bool {
@@ -687,13 +729,17 @@ fn calendar_due<'a>(events: &'a [CalendarEvent], now: DateTime<Utc>, s: &AutoRec
 }
 
 /// AIWAH: why a running recording should stop on its own, if it should.
-/// - the call app let go of the microphone for 20 s (Windows knows which app holds it);
-/// - nobody spoke for a while: 2 min once the calendar meeting is over, 5 min for a call,
-///   15 min for a recording started by hand with no call. Never while paused.
+/// - a detected call ends when its app lets go of the microphone (Windows knows which app holds
+///   it), or, for Google Meet in a browser, when the Meet call tab is gone, for `STOP_DEBOUNCE`.
+///   Nobody has to speak. Muting keeps the capture session open, so it does not end a call;
+/// - a recording with no call app to follow stops after a long silence (2 min once the calendar
+///   meeting is over, 5 min for a call on macOS, 15 min for one started by hand).
+/// Never while paused.
 fn auto_stop_reason(
     s: &AutoRecSettings,
     ctx: &RecordingContext,
     active: &HashSet<String>,
+    meet_live: Option<bool>,
     paused: bool,
     w: &mut Watch,
     now: DateTime<Utc>,
@@ -705,22 +751,23 @@ fn auto_stop_reason(
         }
         return None;
     }
-    let call_app = ctx.app_id.as_deref().filter(|id| *id != "unknown");
-    match call_app {
-        Some(id) if !active.contains(id) => {
-            let since = *w.absent_since.get_or_insert_with(Instant::now);
-            if since.elapsed() >= AUTO_STOP_GRACE {
-                return Some(format!("{} released the microphone", ctx.app_name.as_deref().unwrap_or("the call app")));
-            }
+    if let Some(id) = ctx.app_id.as_deref().filter(|id| *id != "unknown") {
+        let holds_mic = active.contains(id);
+        if holds_mic && meet_live != Some(false) {
+            w.absent_since = None;
+        } else if w.absent_since.get_or_insert_with(Instant::now).elapsed() >= STOP_DEBOUNCE {
+            let app = ctx.app_name.as_deref().unwrap_or("the call app");
+            return Some(if holds_mic { "the Google Meet call tab is gone".to_string() } else { format!("{} released the microphone", app) });
         }
-        _ => w.absent_since = None,
+        return None;
     }
+    w.absent_since = None;
     let silent = speakers::silent_for_secs();
     let event_over = ctx.event.as_ref().map(|e| now > e.end).unwrap_or(false);
     let limit = if event_over {
         SILENT_AFTER_EVENT_END_SECS
-    } else if call_app.is_some() || ctx.source != "manual" {
-        SILENT_CALL_SECS
+    } else if ctx.source != "manual" {
+        SILENT_UNTRACKED_CALL_SECS
     } else {
         SILENT_MANUAL_SECS
     };
@@ -742,6 +789,11 @@ pub fn start<R: Runtime>(app: &AppHandle<R>) {
                     apply_login_start_default(&app, &pool).await;
                     let (a, p) = (app.clone(), pool.clone());
                     tauri::async_runtime::spawn(async move { super::model_switch::run(&a, &p).await });
+                    let (a, p) = (app.clone(), pool.clone());
+                    tauri::async_runtime::spawn(async move { super::speech_switch::run(&a, &p).await });
+                    let (a, p) = (app.clone(), pool.clone());
+                    tauri::async_runtime::spawn(async move { super::indic_switch::run(&a, &p).await });
+                    super::router::recover_interrupted(&pool).await;
                     cleaned = true;
                 }
                 // AIWAH: a panic in one tick must not end the watcher for the rest of the session
@@ -751,7 +803,7 @@ pub fn start<R: Runtime>(app: &AppHandle<R>) {
                     log::error!("Call watcher tick failed; continuing");
                 }
             }
-            tokio::time::sleep(POLL).await;
+            tokio::time::sleep(if w.was_recording { POLL_RECORDING } else { POLL }).await;
         }
     });
 }
@@ -868,7 +920,7 @@ async fn tick<R: Runtime>(app: &AppHandle<R>, pool: &SqlitePool, w: &mut Watch) 
         }
         w.last_seen = seen;
     }
-    let near_event = event_near(&w.events, now, &s).cloned();
+    let near_event = event_for_call(&w.events, top.as_ref(), now, &s).cloned();
 
     // ── While recording: keep the pill in sync, auto-stop when the call ends ──
     if recording_now {
@@ -889,8 +941,16 @@ async fn tick<R: Runtime>(app: &AppHandle<R>, pool: &SqlitePool, w: &mut Watch) 
                 ctx.platform = p;
             }
             ctx.event = near_event.clone();
+            let tab = tab_code(top.as_ref());
+            ctx.apply_conference(tab);
             meta::set_current(ctx);
         } else {
+            // AIWAH: the Meet code of the room joined; looked for on every tick, so a code that
+            // only shows later in the call is picked up (the tab wins over the calendar's code).
+            let tab = match meta::current().and_then(|c| c.app_id) {
+                Some(id) => tab_code(candidates.iter().find(|c| c.app_id == id)),
+                None => tab_code(top.as_ref()),
+            };
             meta::update_current(|ctx| {
                 if ctx.platform == CallPlatform::Other {
                     if let Some(call) = &top {
@@ -901,9 +961,17 @@ async fn tick<R: Runtime>(app: &AppHandle<R>, pool: &SqlitePool, w: &mut Watch) 
                         }
                     }
                 }
+                // A "Join & record" from the calendar has no call app yet: follow the first matching call.
+                if ctx.app_id.is_none() && ctx.platform != CallPlatform::Other {
+                    if let Some(call) = candidates.iter().find(|c| c.platform == ctx.platform) {
+                        ctx.app_name = Some(call.app_name.clone());
+                        ctx.app_id = Some(call.app_id.clone());
+                    }
+                }
                 if ctx.event.is_none() {
                     ctx.event = near_event.clone();
                 }
+                ctx.apply_conference(tab);
             });
         }
         let Some(ctx) = meta::current() else { return };
@@ -912,7 +980,14 @@ async fn tick<R: Runtime>(app: &AppHandle<R>, pool: &SqlitePool, w: &mut Watch) 
             set_insert(&PROMPTED_EVENTS, &ev.id);
         }
 
-        if let Some(reason) = auto_stop_reason(&s, &ctx, &active, paused, w, now) {
+        // Google Meet in a browser: is its call tab still open? (None: cannot tell, trust the microphone.)
+        let meet_live = match ctx.app_id.as_deref().map(|id| id.rsplit(['\\', '/']).next().unwrap_or(id).to_lowercase()) {
+            Some(exe) if ctx.platform == CallPlatform::GoogleMeet && platform::is_browser_exe(&exe) => {
+                tokio::task::spawn_blocking(move || platform::meet_live(&exe)).await.unwrap_or(None)
+            }
+            _ => None,
+        };
+        if let Some(reason) = auto_stop_reason(&s, &ctx, &active, meet_live, paused, w, now) {
             if w.stop_requested.map(|t| t.elapsed() > Duration::from_secs(60)).unwrap_or(true) {
                 log::info!("Stopping the recording automatically: {}", reason);
                 w.stop_requested = Some(Instant::now());
@@ -941,6 +1016,11 @@ async fn tick<R: Runtime>(app: &AppHandle<R>, pool: &SqlitePool, w: &mut Watch) 
         if current.mode == "recording" || current.mode == "starting" {
             set_state(app, FloatingState::hidden());
         }
+    }
+
+    // A Meet that is over can be recorded again when the same one is rejoined.
+    if !candidates.iter().any(|c| c.platform == CallPlatform::GoogleMeet) {
+        w.auto_started.retain(|k| !k.starts_with("meet:"));
     }
 
     // Waiting for the main window to start a recording.
@@ -1104,17 +1184,19 @@ async fn tick<R: Runtime>(app: &AppHandle<R>, pool: &SqlitePool, w: &mut Watch) 
 pub async fn record_event<R: Runtime>(app: &AppHandle<R>, pool: &sqlx::SqlitePool, event_id: &str) -> Result<(), String> {
     let now = Utc::now();
     let events = calendar::upcoming_events(pool, now - chrono::Duration::hours(6), now + chrono::Duration::days(31)).await?;
-    let event = events
-        .into_iter()
-        .find(|e| e.id == event_id)
-        .ok_or_else(|| "That calendar event was not found. Refresh the calendar and try again.".to_string())?;
+    let found = match events.into_iter().find(|e| e.id == event_id) {
+        Some(e) => Some(e),
+        // The calendar view can show events outside that window.
+        None => calendar::event_by_id(pool, event_id).await?,
+    };
+    let event = found.ok_or_else(|| "That calendar event was not found. Refresh the calendar and try again.".to_string())?;
     set_insert(&PROMPTED_EVENTS, &event.id);
     let platform = event
         .meeting_url
         .as_deref()
         .and_then(platform::platform_from_url)
         .unwrap_or(CallPlatform::Other);
-    let ctx = RecordingContext {
+    let mut ctx = RecordingContext {
         platform,
         app_name: None,
         app_id: None,
@@ -1122,6 +1204,141 @@ pub async fn record_event<R: Runtime>(app: &AppHandle<R>, pool: &sqlx::SqlitePoo
         title: Some(event.title.clone()),
         event: Some(event),
         started_at: Utc::now(),
+        conference_code: None,
     };
+    ctx.apply_conference(None);
     start_recording(app, ctx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctx(app_id: Option<&str>, platform: CallPlatform) -> RecordingContext {
+        RecordingContext {
+            platform,
+            app_name: app_id.map(|_| "Chrome".to_string()),
+            app_id: app_id.map(str::to_string),
+            source: "prompt",
+            event: None,
+            title: None,
+            started_at: Utc::now(),
+            conference_code: None,
+        }
+    }
+
+    fn active(ids: &[&str]) -> HashSet<String> {
+        ids.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn gone_for(secs: u64) -> Watch {
+        Watch { absent_since: Instant::now().checked_sub(Duration::from_secs(secs)), ..Default::default() }
+    }
+
+    #[test]
+    fn call_that_holds_the_mic_keeps_recording() {
+        let s = AutoRecSettings::default();
+        let c = ctx(Some("chrome"), CallPlatform::GoogleMeet);
+        let mut w = gone_for(60);
+        assert!(auto_stop_reason(&s, &c, &active(&["chrome"]), Some(true), false, &mut w, Utc::now()).is_none());
+        assert!(w.absent_since.is_none());
+        // Meet tab state unknown (UI Automation unavailable): the microphone decides.
+        assert!(auto_stop_reason(&s, &c, &active(&["chrome"]), None, false, &mut w, Utc::now()).is_none());
+    }
+
+    #[test]
+    fn released_mic_stops_after_the_debounce_only() {
+        let s = AutoRecSettings::default();
+        let c = ctx(Some("zoom"), CallPlatform::Zoom);
+        let mut w = Watch::default();
+        assert!(auto_stop_reason(&s, &c, &active(&[]), None, false, &mut w, Utc::now()).is_none());
+        assert!(w.absent_since.is_some());
+        let mut w = gone_for(3);
+        let reason = auto_stop_reason(&s, &c, &active(&[]), None, false, &mut w, Utc::now());
+        assert_eq!(reason.as_deref(), Some("Chrome released the microphone"));
+        // A capture restart that is back before the debounce ends does not stop it.
+        let mut w = gone_for(1);
+        assert!(auto_stop_reason(&s, &c, &active(&["zoom"]), None, false, &mut w, Utc::now()).is_none());
+        assert!(w.absent_since.is_none());
+    }
+
+    fn event(id: &str, mins_from_now: i64, url: Option<&str>) -> CalendarEvent {
+        let start = Utc::now() + chrono::Duration::minutes(mins_from_now);
+        CalendarEvent {
+            id: id.to_string(),
+            title: format!("Event {}", id),
+            start,
+            end: start + chrono::Duration::minutes(30),
+            meeting_url: url.map(str::to_string),
+            attendees: Vec::new(),
+            organizer_email: None,
+            self_response: None,
+            description: None,
+            all_day: false,
+            html_link: None,
+            ical_uid: None,
+            recurring_event_id: None,
+            original_start: None,
+            conference_code: None,
+        }
+    }
+
+    fn meet(title: &str) -> DetectedCall {
+        DetectedCall {
+            platform: CallPlatform::GoogleMeet,
+            app_name: "Google Meet".to_string(),
+            app_id: "chrome.exe".to_string(),
+            window_title: Some(title.to_string()),
+            via: Some("browser tab".to_string()),
+            tabs_checked: true,
+        }
+    }
+
+    #[test]
+    fn calendar_event_follows_the_meet_code() {
+        let s = AutoRecSettings::default();
+        let events = vec![
+            event("near", 0, Some("https://meet.google.com/aaa-bbbb-ccc")),
+            event("mine", -10, Some("https://meet.google.com/xyz-wxyz-xyz")),
+        ];
+        let now = Utc::now();
+        let call = meet("Meet - xyz-wxyz-xyz");
+        assert_eq!(event_for_call(&events, Some(&call), now, &s).map(|e| e.id.as_str()), Some("mine"));
+        // An unscheduled Meet during another meeting gets no event.
+        let other = meet("Meet - qqq-qqqq-qqq");
+        assert!(event_for_call(&events, Some(&other), now, &s).is_none());
+        // No Meet code (Zoom, or a Meet titled by name): the nearest event, as before.
+        assert_eq!(event_for_call(&events, None, now, &s).map(|e| e.id.as_str()), Some("near"));
+        let no_link = vec![event("plain", 0, None)];
+        assert_eq!(event_for_call(&no_link, Some(&other), now, &s).map(|e| e.id.as_str()), Some("plain"));
+    }
+
+    #[test]
+    fn meet_tab_gone_stops_even_if_the_browser_holds_the_mic() {
+        let s = AutoRecSettings::default();
+        let c = ctx(Some("chrome"), CallPlatform::GoogleMeet);
+        let mut w = gone_for(3);
+        let reason = auto_stop_reason(&s, &c, &active(&["chrome"]), Some(false), false, &mut w, Utc::now());
+        assert_eq!(reason.as_deref(), Some("the Google Meet call tab is gone"));
+    }
+
+    #[test]
+    fn paused_or_switched_off_never_stops() {
+        let mut s = AutoRecSettings::default();
+        let c = ctx(Some("chrome"), CallPlatform::GoogleMeet);
+        let mut w = gone_for(60);
+        assert!(auto_stop_reason(&s, &c, &active(&[]), Some(false), true, &mut w, Utc::now()).is_none());
+        assert!(w.absent_since.is_none());
+        s.auto_stop = false;
+        let mut w = gone_for(60);
+        assert!(auto_stop_reason(&s, &c, &active(&[]), Some(false), false, &mut w, Utc::now()).is_none());
+    }
+
+    #[test]
+    fn recording_with_no_call_app_is_not_stopped_by_the_mic() {
+        let s = AutoRecSettings::default();
+        let c = ctx(None, CallPlatform::Other);
+        let mut w = gone_for(60);
+        assert!(auto_stop_reason(&s, &c, &active(&[]), None, false, &mut w, Utc::now()).is_none());
+    }
 }

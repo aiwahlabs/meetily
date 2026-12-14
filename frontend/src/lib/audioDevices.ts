@@ -9,6 +9,19 @@ export interface AudioDevice {
   is_default?: boolean;
 }
 
+/** AIWAH: a device the running recording captures from right now. */
+export interface DeviceInUse {
+  name: string;
+  label: string;
+  /** True when this role is on Automatic and moves with the system default. */
+  following_default: boolean;
+}
+
+export interface DevicesInUse {
+  microphone: DeviceInUse | null;
+  system: DeviceInUse | null;
+}
+
 export interface SelectedDevices {
   micDevice: string | null;
   systemDevice: string | null;
@@ -66,6 +79,19 @@ export async function fetchAudioDevices(): Promise<AudioDevice[]> {
   rememberLabels(devices);
   return devices;
 }
+
+/** Devices the running recording uses, or null when nothing is recording. */
+export async function fetchRecordingDevices(): Promise<DevicesInUse | null> {
+  try {
+    return await invoke<DevicesInUse | null>('get_recording_devices');
+  } catch (err) {
+    console.error('Failed to read recording devices:', err);
+    return null;
+  }
+}
+
+export const AUTOMATIC_MIC_LABEL = 'Automatic (follows your headphones)';
+export const AUTOMATIC_SYSTEM_LABEL = 'Automatic (follows your headphones)';
 
 export function cachedDeviceLabel(id: string): string {
   return labelCache.get(id) ?? id;

@@ -9,6 +9,8 @@ import { Button } from "@/components/ui/button"
 import { ConfirmDialog } from "@/components/ui/dialog"
 import { SettingsRow, SettingsSection } from "@/components/ui/settings-page"
 import { account, type AccountStatus } from "@/lib/aiwah/api"
+import { useMyAvatarSrc } from "@/lib/aiwah/avatar"
+import { AvatarEditor } from "./AvatarEditor"
 
 const msg = (e: unknown) => (e instanceof Error ? e.message : String(e))
 
@@ -18,6 +20,8 @@ export function AccountSection() {
   const [signingIn, setSigningIn] = useState(false)
   const [signInError, setSignInError] = useState<string | null>(null)
   const [confirmOpen, setConfirmOpen] = useState(false)
+  const [avatarOpen, setAvatarOpen] = useState(false)
+  const avatarSrc = useMyAvatarSrc(status?.signedIn ? status : null)
 
   const load = useCallback(async () => {
     try {
@@ -70,6 +74,18 @@ export function AccountSection() {
           )}
         </SettingsRow>
       ) : status.signedIn ? (
+        <>
+        <SettingsRow
+          label="Profile picture"
+          description="Pick a style or upload a photo. It stays on this computer."
+          keywords={["avatar", "photo", "picture", "image", "profile"]}
+        >
+          <Avatar seed={status.email ?? "me"} src={avatarSrc} name={status.name ?? undefined} size={40} />
+          <Button size="sm" variant="outline" onClick={() => setAvatarOpen(true)}>
+            Change
+          </Button>
+          <AvatarEditor open={avatarOpen} onOpenChange={setAvatarOpen} owner={status} />
+        </SettingsRow>
         <SettingsRow
           label={status.name ?? status.email ?? "Signed in"}
           description={
@@ -82,7 +98,6 @@ export function AccountSection() {
           }
           keywords={["google", "email", "calendar", "sign out", "log out"]}
         >
-          <Avatar seed={status.email ?? "me"} src={status.picture ?? undefined} name={status.name ?? undefined} size={32} />
           <ConfirmDialog
             open={confirmOpen}
             onOpenChange={setConfirmOpen}
@@ -97,6 +112,7 @@ export function AccountSection() {
             }
           />
         </SettingsRow>
+        </>
       ) : (
         <SettingsRow
           label="Not signed in"

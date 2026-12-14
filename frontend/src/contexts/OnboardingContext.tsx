@@ -26,7 +26,7 @@ export function isAccountOk(s: AccountStatus | null | undefined): boolean {
   return !!s && s.signedIn && s.domainOk;
 }
 
-const PARAKEET_MODEL = 'parakeet-tdt-0.6b-v3-int8';
+const COHERE_MODEL = 'cohere-transcribe-2.0-nano-int8';
 
 interface OnboardingStatus {
   version: string;
@@ -287,13 +287,13 @@ export function OnboardingProvider({ children }: { children: React.ReactNode }) 
     if (ready && !accountOk && currentStep > STEP.SIGN_IN) setCurrentStep(STEP.SIGN_IN);
   }, [ready, accountOk, currentStep]);
 
-  // Listen to Parakeet download progress
+  // Listen to Cohere (transcription) download progress
   useEffect(() => {
     const unlisten = listen<ParakeetDownloadProgressEvent>(
-      'parakeet-model-download-progress',
+      'cohere-model-download-progress',
       (event) => {
         const { modelName, progress, downloaded_mb, total_mb, speed_mbps, status } = event.payload;
-        if (modelName !== PARAKEET_MODEL) return;
+        if (modelName !== COHERE_MODEL) return;
 
         if (status === 'cancelled') {
           setIsBackgroundDownloading(false);
@@ -322,10 +322,10 @@ export function OnboardingProvider({ children }: { children: React.ReactNode }) 
     );
 
     const unlistenComplete = listen<{ modelName: string }>(
-      'parakeet-model-download-complete',
+      'cohere-model-download-complete',
       (event) => {
         const { modelName } = event.payload;
-        if (modelName === PARAKEET_MODEL) {
+        if (modelName === COHERE_MODEL) {
           setParakeetDownloaded(true);
           setParakeetProgress(100);
         }
@@ -333,11 +333,11 @@ export function OnboardingProvider({ children }: { children: React.ReactNode }) 
     );
 
     const unlistenError = listen<{ modelName: string; error: string }>(
-      'parakeet-model-download-error',
+      'cohere-model-download-error',
       (event) => {
         const { modelName } = event.payload;
-        if (modelName === PARAKEET_MODEL) {
-          console.error('Parakeet download error:', event.payload.error);
+        if (modelName === COHERE_MODEL) {
+          console.error('Cohere download error:', event.payload.error);
         }
       }
     );
@@ -464,13 +464,13 @@ export function OnboardingProvider({ children }: { children: React.ReactNode }) 
     let summaryModelDownloaded = false;
     let selectedSummaryModel = '';
 
-    // Verify Parakeet model exists on disk
+    // Verify the Cohere model exists on disk
     try {
-      await invoke('parakeet_init');
-      parakeetDownloaded = await invoke<boolean>('parakeet_has_available_models');
-      console.log('[OnboardingContext] Parakeet verified on disk:', parakeetDownloaded);
+      await invoke('cohere_init');
+      parakeetDownloaded = await invoke<boolean>('cohere_has_available_models');
+      console.log('[OnboardingContext] Cohere verified on disk:', parakeetDownloaded);
     } catch (error) {
-      console.warn('[OnboardingContext] Failed to verify Parakeet:', error);
+      console.warn('[OnboardingContext] Failed to verify Cohere:', error);
       parakeetDownloaded = false;
     }
 
@@ -612,11 +612,14 @@ export function OnboardingProvider({ children }: { children: React.ReactNode }) 
 
       setIsBackgroundDownloading(true);
 
-      // Start Parakeet download first (speech recognition - always required)
+      // Start the Cohere download first (speech recognition - always required)
       if (shouldStartParakeet) {
-        console.log('[OnboardingContext] Starting Parakeet download');
-        invoke('parakeet_download_model', { modelName: PARAKEET_MODEL })
-          .catch(err => console.error('[OnboardingContext] Parakeet download failed:', err));
+        console.log('[OnboardingContext] Starting Cohere download');
+        invoke('cohere_download_model')
+          .catch(err => {
+            if (String(err).includes('already in progress')) return;
+            console.error('[OnboardingContext] Cohere download failed:', err);
+          });
       }
 
       // Start selected Summary Model download immediately so completion cannot race the request.
@@ -633,7 +636,7 @@ export function OnboardingProvider({ children }: { children: React.ReactNode }) 
   // Check if any models are currently downloading (for re-entry)
   const checkActiveDownloads = async () => {
     try {
-      const models = await invoke<any[]>('parakeet_get_available_models');
+      const models = await invoke<any[]>('cohere_get_available_models');
       const isDownloading = models.some(m => m.status && (typeof m.status === 'object' ? 'Downloading' in m.status : m.status === 'Downloading'));
       
       if (isDownloading) {
@@ -650,9 +653,9 @@ export function OnboardingProvider({ children }: { children: React.ReactNode }) 
 
   const retryParakeetDownload = async () => {
     if (!accountOkRef.current) throw new Error('Sign in required');
-    console.log('[OnboardingContext] Retrying Parakeet download');
+    console.log('[OnboardingContext] Retrying Cohere download');
     try {
-      await invoke('parakeet_retry_download', { modelName: PARAKEET_MODEL });
+      await invoke('cohere_download_model');
     } catch (error) {
       console.error('[OnboardingContext] Retry failed:', error);
       throw error;

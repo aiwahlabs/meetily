@@ -1,19 +1,50 @@
-//! Spoken language identification used to route between English (Parakeet)
-//! and Indic (IndicConformer) recognizers. Uses whisper.cpp's language
-//! detector (encoder pass only, no decoding) on a multilingual ggml model.
+//! Spoken language identification used to route a recording to Cohere (English and other
+//! languages) or Sarvam (Indian languages). Uses whisper.cpp's language detector (encoder
+//! pass only, no decoding) on a multilingual ggml model, over several ~30 s windows of speech
+//! taken from across the whole recording so code-mixed meetings (Tanglish, Manglish,
+//! Hinglish) are judged on more than their opening seconds.
 
 use anyhow::{anyhow, Result};
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Manager, Runtime};
 use whisper_rs::{WhisperContext, WhisperContextParameters};
 
+/// (language code, English name) of the Indian languages Sarvam transcribes.
+pub const SUPPORTED: &[(&str, &str)] = &[
+    ("as", "Assamese"),
+    ("bn", "Bengali"),
+    ("brx", "Bodo"),
+    ("doi", "Dogri"),
+    ("gu", "Gujarati"),
+    ("hi", "Hindi"),
+    ("kn", "Kannada"),
+    ("kok", "Konkani"),
+    ("ks", "Kashmiri"),
+    ("mai", "Maithili"),
+    ("ml", "Malayalam"),
+    ("mni", "Manipuri"),
+    ("mr", "Marathi"),
+    ("ne", "Nepali"),
+    ("or", "Odia"),
+    ("pa", "Punjabi"),
+    ("sa", "Sanskrit"),
+    ("sat", "Santali"),
+    ("sd", "Sindhi"),
+    ("ta", "Tamil"),
+    ("te", "Telugu"),
+    ("ur", "Urdu"),
+];
+
 const SAMPLE_RATE: usize = 16_000;
 const WINDOW: usize = 30 * SAMPLE_RATE;
 /// Windows shorter than this are too short to identify anything.
 const MIN_WINDOW: usize = SAMPLE_RATE; // 1 s
-/// Indic is preferred when its averaged probability reaches this value
-/// (English-Indic code-mixing pulls probability towards "en").
-pub const INDIC_PREFER_THRESHOLD: f32 = 0.35;
+/// At most this many windows are checked.
+pub const MAX_WINDOWS: usize = 8;
+/// One window per this much speech (so a 6-minute call gets 8).
+const SPEECH_PER_WINDOW: usize = 45 * SAMPLE_RATE;
+/// An Indian language owning at least this share of windows routes the meeting to Sarvam.
+pub const INDIC_SHARE_THRESHOLD: f32 = 0.25;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Route {
@@ -65,26 +96,26 @@ impl LangDetector {
         Ok(out)
     }
 
-    /// Probabilities for up to 3 windows of 30 s taken from the beginning, middle
-    /// and end of the audio (fewer windows for shorter audio; silent/too-short
-    /// windows are skipped).
-    pub fn detect_windows(&self, samples_16k_mono: &[f32]) -> Result<Vec<Vec<(String, f32)>>> {
+    /// Probabilities for each window (windows too short to identify are skipped).
+    pub fn detect_windows(&self, windows: &[Vec<f32>]) -> Result<Vec<Vec<(String, f32)>>> {
         let mut result = Vec::new();
-        for (a, b) in window_ranges(samples_16k_mono.len()) {
-            if b - a < MIN_WINDOW {
+        for (i, w) in windows.iter().enumerate() {
+            if w.len() < MIN_WINDOW {
                 continue;
             }
-            result.push(self.detect(&samples_16k_mono[a..b])?);
+            let probs = self.detect(w)?;
+            log::debug!(
+                "Language window {}/{}: {}",
+                i + 1,
+                windows.len(),
+                probs.iter().take(3).map(|(c, p)| format!("{} {:.2}", c, p)).collect::<Vec<_>>().join(", ")
+            );
+            result.push(probs);
         }
         if result.is_empty() {
             return Err(anyhow!("Audio too short for language identification"));
         }
         Ok(result)
-    }
-
-    /// Convenience: sample windows, detect, and route.
-    pub fn detect_route(&self, samples_16k_mono: &[f32], allowed_indic: &[&str]) -> Result<Route> {
-        Ok(route(&self.detect_windows(samples_16k_mono)?, allowed_indic))
     }
 }
 
@@ -125,80 +156,91 @@ pub fn model_path<R: Runtime>(app: &AppHandle<R>) -> Option<PathBuf> {
     find_model(&app.path().app_data_dir().ok()?)
 }
 
-/// Blocking: sample up to 3 windows of `samples_16k_mono`, detect, and route.
-/// Error is a user-presentable string.
-pub fn route_audio(
-    samples_16k_mono: &[f32],
-    model_path: &Path,
-    allowed_indic: &[&str],
-) -> Result<Route, String> {
-    let det = LangDetector::new(model_path).map_err(|e| e.to_string())?;
-    det.detect_route(samples_16k_mono, allowed_indic)
-        .map_err(|e| e.to_string())
+/// Window layout over `total` samples of speech: (start, length) pairs, evenly spaced over
+/// the whole recording, one window per ~45 s of speech (1 to 8 windows) of 30 s each.
+pub fn window_layout(total: usize) -> Vec<(usize, usize)> {
+    if total <= WINDOW {
+        return vec![(0, total)];
+    }
+    let n = (total / SPEECH_PER_WINDOW).clamp(2, MAX_WINDOWS);
+    let last_start = total - WINDOW;
+    (0..n).map(|i| (last_start * i / (n - 1), WINDOW)).collect()
 }
 
-/// One-shot detection (loads the model each call; prefer `LangDetector`).
-pub fn detect(samples_16k_mono: &[f32], model_path: &Path) -> Result<Vec<(String, f32)>> {
-    LangDetector::new(model_path)?.detect(samples_16k_mono)
-}
-
-/// AIWAH: choose among the allowed Indian languages with IndicConformer's own output heads,
-/// over the same windows Whisper uses. Whisper base still decides English vs Indic; it mixed
-/// up close languages (7 of 20 Tamil test clips heard as Malayalam), this picked 40 of 40.
-pub fn pick_indic(
-    engine: &super::IndicEngine,
-    samples_16k_mono: &[f32],
-    allowed_indic: &[&str],
-) -> Result<Option<(String, f32)>> {
-    let windows: Vec<&[f32]> = window_ranges(samples_16k_mono.len())
+/// Cut the speech windows out of `pieces` (speech segments in time order, silence already
+/// removed) as if they were one continuous stream.
+pub fn speech_windows(pieces: &[&[f32]]) -> Vec<Vec<f32>> {
+    let total: usize = pieces.iter().map(|p| p.len()).sum();
+    window_layout(total)
         .into_iter()
-        .map(|(a, b)| &samples_16k_mono[a..b])
-        .collect();
-    Ok(engine.language_scores(&windows, allowed_indic)?.into_iter().next())
+        .map(|(start, len)| {
+            let (mut out, mut pos) = (Vec::with_capacity(len), 0usize);
+            for p in pieces {
+                let end = pos + p.len();
+                if end > start && pos < start + len {
+                    let a = start.saturating_sub(pos);
+                    let b = (start + len - pos).min(p.len());
+                    out.extend_from_slice(&p[a..b]);
+                }
+                pos = end;
+                if pos >= start + len {
+                    break;
+                }
+            }
+            out
+        })
+        .collect()
 }
 
-/// Window boundaries: whole audio if <= 30 s, else 30 s at the start, middle and end.
-fn window_ranges(n: usize) -> Vec<(usize, usize)> {
-    if n <= WINDOW {
-        return vec![(0, n)];
-    }
-    if n <= 2 * WINDOW {
-        return vec![(0, WINDOW), (n - WINDOW, n)];
-    }
-    let mid = (n - WINDOW) / 2;
-    vec![(0, WINDOW), (mid, mid + WINDOW), (n - WINDOW, n)]
+/// What detection decided, with the numbers behind it (for the log).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Decision {
+    pub route: Route,
+    pub windows: usize,
+    /// Windows won by each allowed Indian language, most first.
+    pub wins: Vec<(String, usize)>,
 }
 
-/// Decide English vs Indic from per-window probability lists (as returned by `detect`).
+/// Decide English vs Indian from per-window probability lists (as returned by `detect`).
 ///
-/// Probabilities are averaged per language over windows, restricted to
-/// {"en"} + `allowed_indic`. Indic wins when the best allowed Indic language
-/// has averaged probability >= 0.35 (code-mixed speech) or beats English
-/// outright; otherwise English.
-pub fn route(window_probs: &[Vec<(String, f32)>], allowed_indic: &[&str]) -> Route {
-    if window_probs.is_empty() {
-        return Route::English;
-    }
-    let n = window_probs.len() as f32;
-    let avg = |code: &str| -> f32 {
-        window_probs
-            .iter()
-            .map(|w| w.iter().find(|(c, _)| c == code).map(|(_, p)| *p).unwrap_or(0.0))
-            .sum::<f32>()
-            / n
-    };
-    let p_en = avg("en");
-    let mut best: Option<(&str, f32)> = None;
-    for &code in allowed_indic {
-        let p = avg(code);
-        if best.map(|(_, bp)| p > bp).unwrap_or(true) {
-            best = Some((code, p));
+/// Each window is won by the most probable of {"en"} and `allowed_indic`. An Indian language
+/// routes the meeting to Sarvam when it wins at least `INDIC_SHARE_THRESHOLD` of the windows
+/// (code-mixed speech keeps English winning some windows); the one that wins most is chosen,
+/// ties broken by total probability.
+pub fn route_windows(window_probs: &[Vec<(String, f32)>], allowed_indic: &[&str]) -> Decision {
+    let n = window_probs.len();
+    let p = |w: &Vec<(String, f32)>, code: &str| w.iter().find(|(c, _)| c == code).map(|(_, p)| *p).unwrap_or(0.0);
+    let mut wins: Vec<(String, usize, f32)> = allowed_indic.iter().map(|c| (c.to_string(), 0usize, 0.0f32)).collect();
+    for w in window_probs {
+        let mut best = ("en", p(w, "en"));
+        for &code in allowed_indic {
+            let pr = p(w, code);
+            if pr > best.1 {
+                best = (code, pr);
+            }
+        }
+        if let Some(e) = wins.iter_mut().find(|e| e.0 == best.0) {
+            e.1 += 1;
         }
     }
-    match best {
-        Some((code, p)) if p >= INDIC_PREFER_THRESHOLD || p > p_en => Route::Indic(code.to_string()),
-        _ => Route::English,
+    for e in wins.iter_mut() {
+        e.2 = window_probs.iter().map(|w| p(w, &e.0)).sum();
     }
+    wins.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal)));
+    let route = match wins.first() {
+        Some((code, count, _)) if n > 0 && *count as f32 / n as f32 >= INDIC_SHARE_THRESHOLD => Route::Indic(code.clone()),
+        _ => Route::English,
+    };
+    Decision { route, windows: n, wins: wins.into_iter().filter(|e| e.1 > 0).map(|e| (e.0, e.1)).collect() }
+}
+
+/// Blocking: detect over the speech windows and decide. Error is a user-presentable string.
+pub fn detect_route(windows: &[Vec<f32>], model_path: &Path, allowed_indic: &[&str]) -> Result<Decision, String> {
+    let det = LangDetector::new(model_path).map_err(|e| e.to_string())?;
+    let probs = det.detect_windows(windows).map_err(|e| e.to_string())?;
+    let d = route_windows(&probs, allowed_indic);
+    log::info!("Language detection: {:?} from {} windows (Indian-language wins: {:?})", d.route, d.windows, d.wins);
+    Ok(d)
 }
 
 #[cfg(test)]
@@ -211,63 +253,80 @@ mod tests {
 
     #[test]
     fn clear_english() {
-        let r = route(&[w(&[("en", 0.9), ("hi", 0.05)]), w(&[("en", 0.8), ("ml", 0.1)])], &["hi", "ml"]);
-        assert_eq!(r, Route::English);
+        let d = route_windows(&[w(&[("en", 0.9), ("hi", 0.05)]), w(&[("en", 0.8), ("ml", 0.1)])], &["hi", "ml"]);
+        assert_eq!(d.route, Route::English);
     }
 
     #[test]
     fn clear_indic() {
-        let r = route(&[w(&[("ml", 0.8), ("en", 0.1)]), w(&[("ml", 0.9), ("en", 0.05)])], &["hi", "ml"]);
-        assert_eq!(r, Route::Indic("ml".into()));
+        let d = route_windows(&[w(&[("ml", 0.8), ("en", 0.1)]), w(&[("ml", 0.9), ("en", 0.05)])], &["hi", "ml"]);
+        assert_eq!(d.route, Route::Indic("ml".into()));
+        assert_eq!(d.wins, vec![("ml".to_string(), 2)]);
     }
 
     #[test]
-    fn code_mixed_prefers_indic_at_threshold() {
-        // en 0.55 vs ml 0.36 averaged: Malayalam with many English words.
-        let r = route(&[w(&[("en", 0.6), ("ml", 0.32)]), w(&[("en", 0.5), ("ml", 0.40)])], &["ml"]);
-        assert_eq!(r, Route::Indic("ml".into()));
+    fn code_mixed_meeting_routes_when_a_quarter_of_windows_are_indian() {
+        // Tanglish: English wins 6 of 8 windows, Tamil wins 2 (25%).
+        let mut ws: Vec<Vec<(String, f32)>> = (0..6).map(|_| w(&[("en", 0.7), ("ta", 0.2)])).collect();
+        ws.push(w(&[("ta", 0.6), ("en", 0.3)]));
+        ws.push(w(&[("ta", 0.5), ("en", 0.4)]));
+        assert_eq!(route_windows(&ws, &["ta"]).route, Route::Indic("ta".into()));
     }
 
     #[test]
-    fn below_threshold_stays_english() {
-        let r = route(&[w(&[("en", 0.6), ("ml", 0.30)])], &["ml"]);
-        assert_eq!(r, Route::English);
+    fn a_lone_indian_window_is_not_enough() {
+        let mut ws: Vec<Vec<(String, f32)>> = (0..7).map(|_| w(&[("en", 0.8), ("ta", 0.1)])).collect();
+        ws.push(w(&[("ta", 0.9), ("en", 0.05)]));
+        assert_eq!(route_windows(&ws, &["ta"]).route, Route::English); // 1 of 8 = 12.5%
     }
 
     #[test]
     fn disallowed_languages_are_ignored() {
-        let r = route(&[w(&[("en", 0.3), ("hi", 0.6)])], &["ta"]);
-        assert_eq!(r, Route::English);
+        let d = route_windows(&[w(&[("en", 0.3), ("hi", 0.6)])], &["ta"]);
+        assert_eq!(d.route, Route::English);
     }
 
     #[test]
-    fn averages_across_windows_and_picks_best_indic() {
-        let r = route(
-            &[w(&[("en", 0.1), ("ta", 0.5), ("hi", 0.3)]), w(&[("en", 0.1), ("ta", 0.1), ("hi", 0.7)]), w(&[("hi", 0.6), ("ta", 0.2)])],
-            &["ta", "hi"],
-        );
-        assert_eq!(r, Route::Indic("hi".into()));
+    fn the_language_that_wins_most_windows_is_chosen() {
+        let ws = vec![
+            w(&[("en", 0.1), ("ta", 0.5), ("hi", 0.3)]),
+            w(&[("en", 0.1), ("ta", 0.1), ("hi", 0.7)]),
+            w(&[("hi", 0.6), ("ta", 0.2)]),
+        ];
+        assert_eq!(route_windows(&ws, &["ta", "hi"]).route, Route::Indic("hi".into()));
     }
 
     #[test]
-    fn indic_beats_english_even_below_threshold() {
-        let r = route(&[w(&[("en", 0.1), ("ta", 0.2)])], &["ta"]);
-        assert_eq!(r, Route::Indic("ta".into()));
+    fn empty_or_no_allowed_languages_is_english() {
+        assert_eq!(route_windows(&[], &["ta"]).route, Route::English);
+        assert_eq!(route_windows(&[w(&[("ta", 0.9)])], &[]).route, Route::English);
     }
 
     #[test]
-    fn empty_is_english() {
-        assert_eq!(route(&[], &["ta"]), Route::English);
+    fn window_layout_covers_the_whole_recording() {
+        assert_eq!(window_layout(10 * SAMPLE_RATE), vec![(0, 10 * SAMPLE_RATE)]);
+        let two = window_layout(50 * SAMPLE_RATE);
+        assert_eq!(two.len(), 2);
+        let long = window_layout(3600 * SAMPLE_RATE);
+        assert_eq!(long.len(), MAX_WINDOWS);
+        assert_eq!(long[0].0, 0);
+        let last = long.last().unwrap();
+        assert_eq!(last.0 + last.1, 3600 * SAMPLE_RATE);
+        assert!(long.windows(2).all(|p| p[1].0 > p[0].0));
     }
 
     #[test]
-    fn window_layout() {
-        assert_eq!(window_ranges(10 * SAMPLE_RATE), vec![(0, 10 * SAMPLE_RATE)]);
-        assert_eq!(window_ranges(45 * SAMPLE_RATE).len(), 2);
-        let r = window_ranges(300 * SAMPLE_RATE);
-        assert_eq!(r.len(), 3);
-        assert_eq!(r[0].0, 0);
-        assert_eq!(r[2].1, 300 * SAMPLE_RATE);
-        assert!(r[1].0 > r[0].1 && r[1].1 < r[2].0);
+    fn speech_windows_skip_across_pieces() {
+        // Three speech pieces of 20 s each (60 s of speech): two windows of 30 s.
+        let a = vec![1.0f32; 20 * SAMPLE_RATE];
+        let b = vec![2.0f32; 20 * SAMPLE_RATE];
+        let c = vec![3.0f32; 20 * SAMPLE_RATE];
+        let ws = speech_windows(&[&a, &b, &c]);
+        assert_eq!(ws.len(), 2);
+        assert!(ws.iter().all(|w| w.len() == WINDOW));
+        assert_eq!(ws[0][0], 1.0);
+        assert_eq!(ws[0][WINDOW - 1], 2.0);
+        assert_eq!(ws[1][0], 2.0);
+        assert_eq!(ws[1][WINDOW - 1], 3.0);
     }
 }

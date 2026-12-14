@@ -1,12 +1,14 @@
 "use client"
 
-// AIWAH: the Indian languages pack (IndicConformer) — download, languages spoken, and
-// whether to detect the meeting language automatically.
+// AIWAH: Indian-language meetings. They are transcribed online by Sarvam after the call and
+// written in English. The only model on this device is the small language-detection model
+// (Whisper base); here: its download, which languages to detect, and Sarvam usage.
 
 import { useCallback, useEffect, useState } from "react"
 import { listen } from "@tauri-apps/api/event"
 import { toast } from "sonner"
-import { Check, Languages } from "lucide-react"
+import { Check } from "lucide-react"
+import { Badge, type BadgeTone } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Progress } from "@/components/ui/progress"
 import { SettingsRow, SettingsSection } from "@/components/ui/settings-page"
@@ -16,14 +18,21 @@ import {
   INDIC_LANGUAGES,
   INDIC_PROGRESS_EVENT,
   indicPack,
+  sarvam,
   type IndicPackStatus,
+  type SarvamKeyUsage,
+  type SarvamUsage,
 } from "@/lib/aiwah/api"
 import type { AutoRecApi } from "./CallDetectionSection"
 
 const msg = (e: unknown) => (e instanceof Error ? e.message : String(e))
-const gb = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(bytes >= 1024 ** 3 ? 1 : 2)} GB`
+/** Whisper base, the language-detection model. */
+export const DETECTION_MODEL_SIZE = "142 MB"
+const mb = (bytes: number) => `${Math.round(bytes / 1024 ** 2)} MB`
+const rupees = (v: number) => `₹${v.toFixed(2)}`
+const minutes = (v: number) => v.toFixed(1)
 
-/** Pack status plus download progress, shared by Settings and onboarding. */
+/** Language-detection model status plus download progress, shared by Settings and Home. */
 export function useIndicPack() {
   const [status, setStatus] = useState<IndicPackStatus | null>(null)
   const [progress, setProgress] = useState<{ downloaded: number; total: number } | null>(null)
@@ -53,7 +62,7 @@ export function useIndicPack() {
     setStatus((s) => (s ? { ...s, downloading: true } : s))
     try {
       await indicPack.download()
-      toast.success("Indian languages pack installed")
+      toast.success("Language detection model installed")
     } catch (e) {
       const m = msg(e)
       if (!/cancel/i.test(m)) toast.error(`Download failed: ${m}`)
@@ -70,13 +79,99 @@ export function useIndicPack() {
   const remove = useCallback(async () => {
     try {
       setStatus(await indicPack.remove())
-      toast.message("Indian languages pack removed")
+      toast.message("Language detection model removed")
     } catch (e) {
       toast.error(`Could not remove it: ${msg(e)}`)
     }
   }, [])
 
   return { status, progress, download, cancel, remove, refresh }
+}
+
+const STATUS: Record<NonNullable<SarvamKeyUsage["status"]>, { label: string; tone: BadgeTone }> = {
+  ok: { label: "OK", tone: "success" },
+  no_credits: { label: "No credits", tone: "destructive" },
+  invalid: { label: "Invalid key", tone: "destructive" },
+  rate_limited: { label: "Rate limited", tone: "warning" },
+}
+
+function SarvamUsagePanel() {
+  const [usage, setUsage] = useState<SarvamUsage | null>(null)
+  const [failed, setFailed] = useState(false)
+
+  const load = useCallback(() => {
+    sarvam
+      .usage()
+      .then((u) => {
+        setUsage(u)
+        setFailed(false)
+      })
+      .catch(() => setFailed(true))
+  }, [])
+
+  useEffect(() => {
+    load()
+  }, [load])
+
+  return (
+    <div className="px-4 pb-4">
+      <div className="mb-1 flex items-center justify-between gap-3">
+        <p className="text-sm font-medium text-foreground">Sarvam usage</p>
+        <Button size="sm" variant="ghost" onClick={load}>
+          Refresh
+        </Button>
+      </div>
+      <p className="mb-3 text-meta text-muted-foreground">
+        Sarvam does not report remaining credits, so this counts the audio sent from this device
+        {usage ? `, at an estimated ${rupees(usage.pricePerMinuteInr)} per minute` : ""}. Check your balance in the Sarvam dashboard.
+      </p>
+      {failed ? (
+        <p className="text-sm text-muted-foreground">Could not read the usage. Try Refresh.</p>
+      ) : !usage ? null : !usage.configured ? (
+        <p className="text-sm text-muted-foreground">No Sarvam keys are set up in this build.</p>
+      ) : (
+        <div className="overflow-x-auto rounded-lg border border-border">
+          <table className="w-full min-w-[34rem] text-left text-sm">
+            <thead className="text-meta text-muted-foreground">
+              <tr className="border-b border-border">
+                <th scope="col" className="px-3 py-2 font-medium">Key</th>
+                <th scope="col" className="px-3 py-2 font-medium">Last status</th>
+                <th scope="col" className="px-3 py-2 text-right font-medium">Minutes, month / total</th>
+                <th scope="col" className="px-3 py-2 text-right font-medium">Requests</th>
+                <th scope="col" className="px-3 py-2 text-right font-medium">Cost, month / total</th>
+              </tr>
+            </thead>
+            <tbody className="tabular-nums">
+              {usage.keys.map((k) => {
+                const st = k.status ? STATUS[k.status] : null
+                return (
+                  <tr key={k.label} className="border-b border-border last:border-0">
+                    <td className="px-3 py-2 text-foreground">{k.label}</td>
+                    <td className="px-3 py-2">
+                      {st ? <Badge tone={st.tone} size="sm">{st.label}</Badge> : <span className="text-muted-foreground">Not used yet</span>}
+                    </td>
+                    <td className="px-3 py-2 text-right">{minutes(k.monthMinutes)} / {minutes(k.totalMinutes)}</td>
+                    <td className="px-3 py-2 text-right">{k.requests}</td>
+                    <td className="px-3 py-2 text-right">{rupees(k.monthCostInr)} / {rupees(k.totalCostInr)}</td>
+                  </tr>
+                )
+              })}
+            </tbody>
+            {usage.keys.length > 1 && (
+              <tfoot className="tabular-nums">
+                <tr className="border-t border-border font-medium text-foreground">
+                  <td className="px-3 py-2" colSpan={2}>All keys</td>
+                  <td className="px-3 py-2 text-right">{minutes(usage.monthMinutes)} / {minutes(usage.totalMinutes)}</td>
+                  <td className="px-3 py-2" />
+                  <td className="px-3 py-2 text-right">{rupees(usage.monthCostInr)} / {rupees(usage.totalCostInr)}</td>
+                </tr>
+              </tfoot>
+            )}
+          </table>
+        </div>
+      )}
+    </div>
+  )
 }
 
 export function IndianLanguagesSection({ api }: { api: AutoRecApi }) {
@@ -96,16 +191,32 @@ export function IndianLanguagesSection({ api }: { api: AutoRecApi }) {
     <SettingsSection
       id="indian-languages"
       title="Indian languages"
-      description="Transcribe Malayalam, Tamil, Hindi and other Indian languages on this device with IndicConformer. English stays with the standard model."
+      description="Meetings in Malayalam, Tamil, Hindi and other Indian languages are transcribed online by Sarvam after the call, and the transcript is written in English. English and other languages are transcribed on this device."
     >
       <SettingsRow
-        label="Indian languages pack"
+        label="Online transcription"
+        description={
+          pack.status?.transcriptionReady === false
+            ? "Indian-language transcription isn't set up in this build, so these meetings cannot be transcribed."
+            : "Audio of Indian-language meetings is sent to Sarvam to be transcribed. Nothing is sent during the call, and English meetings never leave this device."
+        }
+        keywords={["sarvam", "online", "english", "transcribe", "privacy"]}
+      >
+        {pack.status ? (
+          <Badge tone={pack.status.transcriptionReady ? "success" : "warning"} size="sm">
+            {pack.status.transcriptionReady ? "Ready" : "Not set up"}
+          </Badge>
+        ) : null}
+      </SettingsRow>
+
+      <SettingsRow
+        label="Language detection model"
         description={
           installed
-            ? `Installed · ${gb(pack.status?.bytesOnDisk ?? 0)} on disk.`
-            : `Download once, about ${gb(pack.status?.downloadBytes || 0.7 * 1024 ** 3)}. Without it, Indian-language meetings are transcribed by HQ instead.`
+            ? `Installed · ${DETECTION_MODEL_SIZE}. Used to tell which language a meeting is in.`
+            : `A small model (Whisper base, ${DETECTION_MODEL_SIZE}) that tells English from your Indian languages. The meeting language picker works without it.`
         }
-        keywords={["malayalam", "tamil", "hindi", "indicconformer", "download", "model"]}
+        keywords={["detect", "language", "whisper", "download", "model"]}
       >
         {downloading ? (
           <div className="flex w-56 flex-col gap-1.5">
@@ -114,7 +225,7 @@ export function IndianLanguagesSection({ api }: { api: AutoRecApi }) {
               label="Downloading"
               value={pack.progress?.total ? pack.progress.downloaded : null}
               max={pack.progress?.total || 1}
-              formatValue={(v, max) => `${gb(v)} of ${gb(max)}`}
+              formatValue={(v, max) => `${mb(v)} of ${mb(max)}`}
             />
             <Button size="sm" variant="ghost" onClick={pack.cancel}>
               Cancel
@@ -126,7 +237,6 @@ export function IndianLanguagesSection({ api }: { api: AutoRecApi }) {
           </Button>
         ) : (
           <Button size="sm" onClick={pack.download}>
-            <Languages />
             Download
           </Button>
         )}
@@ -139,10 +249,10 @@ export function IndianLanguagesSection({ api }: { api: AutoRecApi }) {
             htmlFor="detect-language"
             description={
               installed
-                ? "After each meeting, check whether it was in English or one of your languages below, and transcribe it with the right model. The meeting language picker overrides this."
-                : "Needs the Indian languages pack."
+                ? "After each meeting, listen to several samples from across the recording to tell English from your languages below. Mixed speech such as Tanglish or Hinglish counts as Indian when a quarter of the samples are. The meeting language picker overrides this."
+                : "Needs the language detection model."
             }
-            keywords={["auto", "language", "router"]}
+            keywords={["auto", "language", "mixed", "tanglish", "manglish", "hinglish"]}
           >
             <Switch
               id="detect-language"
@@ -152,25 +262,12 @@ export function IndianLanguagesSection({ api }: { api: AutoRecApi }) {
             />
           </SettingsRow>
 
-          <SettingsRow
-            label="Transcribe into English"
-            htmlFor="translate-to-english"
-            description="Write the transcript of a Malayalam, Tamil or other Indian-language meeting in English, using your summary model. The original is kept next to the recording."
-            keywords={["translate", "english", "malayalam", "language"]}
-          >
-            <Switch
-              id="translate-to-english"
-              checked={s.translateToEnglish}
-              onCheckedChange={(v) => patch({ translateToEnglish: v })}
-            />
-          </SettingsRow>
-
           <div className="px-4 pb-4">
-            <p className="mb-2 text-sm font-medium text-foreground">Languages you speak in meetings</p>
+            <p className="mb-2 text-sm font-medium text-foreground">Languages to detect</p>
             <p className="mb-3 text-meta text-muted-foreground">
               Detection only chooses between English and these, which makes it more accurate.
             </p>
-            <div role="group" aria-label="Languages you speak in meetings" className="flex flex-wrap gap-2">
+            <div role="group" aria-label="Languages to detect" className="flex flex-wrap gap-2">
               {INDIC_LANGUAGES.map((l) => {
                 const on = s.indicLanguages.includes(l.code)
                 return (
@@ -195,6 +292,8 @@ export function IndianLanguagesSection({ api }: { api: AutoRecApi }) {
           </div>
         </>
       )}
+
+      <SarvamUsagePanel />
     </SettingsSection>
   )
 }

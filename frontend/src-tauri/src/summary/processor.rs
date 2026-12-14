@@ -80,7 +80,7 @@ const ENGLISH_BASE_SUMMARY_INSTRUCTION: &str =
     "**Write the summary/report in English regardless of transcript language; non-English prose is invalid.**";
 
 /// AIWAH: how to read Aiwah Minutes transcripts. They come from two on-device engines
-/// (Parakeet for English, IndicConformer for Indian languages), are often code-mixed, and
+/// (Cohere Transcribe for English, IndicConformer for Indian languages), are often code-mixed, and
 /// carry "Name:" speaker labels from the microphone/call-audio split.
 const SOURCE_TRANSCRIPT_NOTES: &str = r#"About the source transcript:
 - It was produced by speech recognition, so expect misheard words, missing punctuation and repeated fragments. Infer the intended meaning from context; never copy obvious recognition errors.
@@ -88,35 +88,17 @@ const SOURCE_TRANSCRIPT_NOTES: &str = r#"About the source transcript:
 - Keep people's names, company and product names, places, numbers, amounts (₹, lakh, crore), dates and times exactly as stated. Write names in their usual English spelling.
 - Lines may start with a speaker label like "Darani S:" (the person recording, on the microphone) or a guest's name (the other side of the call). Use these labels to say who said, decided or committed to what, and to assign owners to action items. If a label is a group such as "Participants (4)", say "the client side" or similar instead of guessing a person."#;
 
-fn resolve_cached_english<'a>(
-    cached: Option<&'a str>,
-    summary_language: Option<&str>,
-) -> Option<&'a str> {
-    let cached_clean = cached.filter(|s| !s.trim().is_empty())?;
-    let target_is_translation = summary_language
-        .and_then(language_name_from_code)
-        .is_some_and(|n| n != "English");
-    if target_is_translation { Some(cached_clean) } else { None }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FinalLanguageAction {
-    ReturnEnglish,
-    NormalizeEnglish,
-    Translate(&'static str),
-}
-
-fn resolve_final_language_action(
-    summary_language: Option<&str>,
-    detected_transcript_language: Option<&str>,
-) -> FinalLanguageAction {
-    match summary_language.and_then(language_name_from_code) {
-        Some(name) if name != "English" => FinalLanguageAction::Translate(name),
-        _ => match detected_transcript_language.and_then(language_name_from_code) {
-            Some("English") => FinalLanguageAction::ReturnEnglish,
-            _ => FinalLanguageAction::NormalizeEnglish,
-        },
+/// AIWAH: summaries are English-only. True when over a tenth of the letters are outside Latin
+/// script, i.e. the model answered in the transcript's language and needs the English pass.
+fn needs_english_normalization(markdown: &str) -> bool {
+    let (mut letters, mut non_latin) = (0usize, 0usize);
+    for c in markdown.chars().filter(|c| c.is_alphabetic()) {
+        letters += 1;
+        if (c as u32) >= 0x250 {
+            non_latin += 1;
+        }
     }
+    non_latin * 10 > letters
 }
 
 fn english_normalization_system_prompt() -> &'static str {
@@ -161,78 +143,6 @@ fn english_markdown_after_normalization_result(
             ))
         }
     }
-}
-
-/// Maps a BCP-47 tag to the English language name used inside LLM prompts.
-///
-/// LLMs respond far more reliably to "in Spanish" than to "in es". Regional
-/// tags (`pt-BR`, `en_GB`) are normalised to their base language; Chinese
-/// variants are disambiguated. Unknown codes return None so the caller falls
-/// back to English rather than injecting a literal ISO code into the prompt.
-pub(crate) fn language_name_from_code(code: &str) -> Option<&'static str> {
-    let normalised = code.to_ascii_lowercase().replace('_', "-");
-    let lookup: &str = match normalised.as_str() {
-        "zh-cn" => "zh",
-        "zh-tw" => return Some("Traditional Chinese"),
-        other => other.split('-').next().unwrap_or(other),
-    };
-    match lookup {
-        "en" => Some("English"),
-        "zh" => Some("Chinese"),
-        "de" => Some("German"),
-        "es" => Some("Spanish"),
-        "ru" => Some("Russian"),
-        "ko" => Some("Korean"),
-        "fr" => Some("French"),
-        "ja" => Some("Japanese"),
-        "pt" => Some("Portuguese"),
-        "it" => Some("Italian"),
-        "nl" => Some("Dutch"),
-        "pl" => Some("Polish"),
-        "ar" => Some("Arabic"),
-        "hi" => Some("Hindi"),
-        "ta" => Some("Tamil"),
-        "tr" => Some("Turkish"),
-        "vi" => Some("Vietnamese"),
-        "th" => Some("Thai"),
-        "id" => Some("Indonesian"),
-        "sv" => Some("Swedish"),
-        "cs" => Some("Czech"),
-        "da" => Some("Danish"),
-        "fi" => Some("Finnish"),
-        "el" => Some("Greek"),
-        "he" => Some("Hebrew"),
-        "hu" => Some("Hungarian"),
-        "no" => Some("Norwegian"),
-        "ro" => Some("Romanian"),
-        "uk" => Some("Ukrainian"),
-        // AIWAH: Indian languages transcribed on device by IndicConformer.
-        "ml" => Some("Malayalam"),
-        "te" => Some("Telugu"),
-        "kn" => Some("Kannada"),
-        "bn" => Some("Bengali"),
-        "mr" => Some("Marathi"),
-        "gu" => Some("Gujarati"),
-        "pa" => Some("Punjabi"),
-        "ur" => Some("Urdu"),
-        "or" => Some("Odia"),
-        "as" => Some("Assamese"),
-        "ne" => Some("Nepali"),
-        _ => None,
-    }
-}
-
-fn translation_system_prompt(target_language: &str) -> String {
-    format!(
-        r#"You are a precise translator. Translate the provided Markdown document into {target_language} while preserving structure exactly.
-
-**CRITICAL RULES:**
-1. Translate every sentence, heading, list item, and table cell into {target_language}.
-2. Preserve the Markdown structure EXACTLY: keep every `#`, `**`, `-`, `|`, code fence marker, and table pipe in the same position.
-3. Do NOT translate: proper nouns (names of people, products, companies), code identifiers, file paths, URLs, numeric values, or text inside backticks.
-4. Do not add commentary or explanation. Output ONLY the translated Markdown.
-5. If a technical term has no standard translation, keep the original English word."#
-    )
 }
 
 fn build_chunk_summary_user_prompt(chunk: &str) -> String {
@@ -377,7 +287,6 @@ pub fn extract_meeting_name_from_markdown(markdown: &str) -> Option<String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GeneratedMeetingSummary {
     pub final_markdown: String,
-    pub english_markdown: String,
     pub successful_chunk_count: i64,
     pub reasoning_stripped: bool,
     pub normalization_fallback: bool,
@@ -401,9 +310,6 @@ pub(crate) async fn generate_meeting_summary(
     top_p: Option<f32>,
     app_data_dir: Option<&PathBuf>,
     cancellation_token: Option<&CancellationToken>,
-    summary_language: Option<&str>,
-    detected_transcript_language: Option<&str>,
-    cached_english: Option<&str>,
 ) -> Result<GeneratedMeetingSummary, String> {
     if cancellation_token.is_some_and(CancellationToken::is_cancelled) {
         return Err("Summary generation was cancelled".to_string());
@@ -411,11 +317,8 @@ pub(crate) async fn generate_meeting_summary(
     info!("Starting summary generation with provider: {:?}, model: {}", provider, model_name);
 
     let total_tokens = rough_token_count(text);
-    let (mut english_markdown, successful_chunk_count, mut reasoning_stripped) =
-        if let Some(cached) = resolve_cached_english(cached_english, summary_language) {
-            info!("✓ Using cached English summary ({} chars), skipping pass 1", cached.len());
-            (cached.to_string(), 1_i64, false)
-        } else {
+    let (english_markdown, successful_chunk_count, mut reasoning_stripped) =
+        {
             let mut content_to_summarize = text.to_string();
             let successful_chunk_count;
             let mut stage_reasoning_stripped = false;
@@ -535,40 +438,25 @@ pub(crate) async fn generate_meeting_summary(
             (cleaned.markdown, successful_chunk_count, stage_reasoning_stripped)
         };
 
-    let (final_markdown, normalization_fallback) =
-        match resolve_final_language_action(summary_language, detected_transcript_language) {
-            FinalLanguageAction::Translate(language) => {
-                let translated = translate_markdown(
-                    client, provider, model_name, api_key, &english_markdown, language,
-                    ollama_endpoint, custom_openai_endpoint, max_tokens, temperature, top_p,
-                    app_data_dir, cancellation_token,
-                )
-                .await
-                .map_err(|error| format!("Translation to {language} failed: {error}"))?;
-                reasoning_stripped |= translated.reasoning_stripped;
-                (translated.markdown, false)
-            }
-            FinalLanguageAction::NormalizeEnglish => {
-                let (normalized, fallback) = english_markdown_after_normalization_result(
-                    &english_markdown,
-                    normalize_markdown_to_english(
-                        client, provider, model_name, api_key, &english_markdown, ollama_endpoint,
-                        custom_openai_endpoint, max_tokens, temperature, top_p, app_data_dir,
-                        cancellation_token,
-                    )
-                    .await,
-                    cancellation_token,
-                )?;
-                reasoning_stripped |= normalized.reasoning_stripped;
-                english_markdown = normalized.markdown.clone();
-                (normalized.markdown, fallback)
-            }
-            FinalLanguageAction::ReturnEnglish => (english_markdown.clone(), false),
-        };
+    let (final_markdown, normalization_fallback) = if needs_english_normalization(&english_markdown) {
+        let (normalized, fallback) = english_markdown_after_normalization_result(
+            &english_markdown,
+            normalize_markdown_to_english(
+                client, provider, model_name, api_key, &english_markdown, ollama_endpoint,
+                custom_openai_endpoint, max_tokens, temperature, top_p, app_data_dir,
+                cancellation_token,
+            )
+            .await,
+            cancellation_token,
+        )?;
+        reasoning_stripped |= normalized.reasoning_stripped;
+        (normalized.markdown, fallback)
+    } else {
+        (english_markdown, false)
+    };
 
     Ok(GeneratedMeetingSummary {
         final_markdown,
-        english_markdown,
         successful_chunk_count,
         reasoning_stripped,
         normalization_fallback,
@@ -603,36 +491,6 @@ async fn run_markdown_transform(
     .map_err(|error| format!("{failure_label} failed: {error}"))?;
     let mut cleaned = clean_llm_markdown_detailed(&completion.content);
     cleaned.reasoning_stripped |= completion.reasoning_stripped;
-    Ok(cleaned)
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn translate_markdown(
-    client: &Client,
-    provider: &LLMProvider,
-    model_name: &str,
-    api_key: &str,
-    english_markdown: &str,
-    target_language: &str,
-    ollama_endpoint: Option<&str>,
-    custom_openai_endpoint: Option<&str>,
-    max_tokens: Option<u32>,
-    temperature: Option<f32>,
-    top_p: Option<f32>,
-    app_data_dir: Option<&PathBuf>,
-    cancellation_token: Option<&CancellationToken>,
-) -> Result<CleanedLlmMarkdown, String> {
-    let system_prompt = translation_system_prompt(target_language);
-    let user_prompt = format!(
-        "Translate the following Markdown document into {target_language}. Return ONLY the translated Markdown, nothing else.\n\n<document>\n{english_markdown}\n</document>"
-    );
-    let cleaned = run_markdown_transform(
-        client, provider, model_name, api_key, &system_prompt, &user_prompt, "Translation pass",
-        ollama_endpoint, custom_openai_endpoint, max_tokens, temperature, top_p, app_data_dir,
-        cancellation_token,
-    )
-    .await?;
-    require_visible_markdown("Translation", &cleaned)?;
     Ok(cleaned)
 }
 
@@ -738,35 +596,11 @@ mod tests {
     }
 
     #[test]
-    fn english_target_with_english_transcript_skips_normalization() {
-        assert_eq!(
-            resolve_final_language_action(Some("en"), Some("en")),
-            FinalLanguageAction::ReturnEnglish
-        );
-    }
-
-    #[test]
-    fn english_target_with_non_english_transcript_normalizes_to_english() {
-        assert_eq!(
-            resolve_final_language_action(Some("en"), Some("ja")),
-            FinalLanguageAction::NormalizeEnglish
-        );
-    }
-
-    #[test]
-    fn english_target_with_unknown_transcript_normalizes_to_english() {
-        assert_eq!(
-            resolve_final_language_action(Some("en"), None),
-            FinalLanguageAction::NormalizeEnglish
-        );
-    }
-
-    #[test]
-    fn non_english_target_uses_translation_flow() {
-        assert_eq!(
-            resolve_final_language_action(Some("fr"), Some("ja")),
-            FinalLanguageAction::Translate("French")
-        );
+    fn english_normalization_only_for_non_latin_output() {
+        assert!(!needs_english_normalization("# Weekly sync\nDecisions: ship on Friday, café budget."));
+        assert!(!needs_english_normalization(""));
+        assert!(needs_english_normalization("# Meeting\nഇന്നത്തെ യോഗത്തിൽ ബജറ്റ് ചർച്ച ചെയ്തു"));
+        assert!(needs_english_normalization("会議の内容を確認しました"));
     }
 
     #[test]
@@ -806,66 +640,6 @@ mod tests {
         let cancellation_token = CancellationToken::new();
         cancellation_token.cancel();
         assert!(!should_retry_chunk_failure(1, Some(&cancellation_token)));
-    }
-
-    // resolve_cached_english matrix -------------------------------------------
-
-    #[test]
-    fn no_cache_no_language_returns_none() {
-        assert_eq!(resolve_cached_english(None, None), None);
-    }
-
-    #[test]
-    fn empty_cache_with_translation_target_returns_none() {
-        assert_eq!(resolve_cached_english(Some(""), Some("fr")), None);
-    }
-
-    #[test]
-    fn whitespace_only_cache_returns_none() {
-        assert_eq!(resolve_cached_english(Some("   \n"), Some("fr")), None);
-    }
-
-    #[test]
-    fn valid_cache_no_language_returns_none() {
-        assert_eq!(resolve_cached_english(Some("body"), None), None);
-    }
-
-    #[test]
-    fn valid_cache_english_target_returns_none() {
-        assert_eq!(resolve_cached_english(Some("body"), Some("en")), None);
-    }
-
-    #[test]
-    fn valid_cache_english_variant_returns_none() {
-        // "en-GB" normalises to English — cache should not be used (re-run pass 1)
-        assert_eq!(resolve_cached_english(Some("body"), Some("en-GB")), None);
-    }
-
-    #[test]
-    fn valid_cache_french_target_returns_cache() {
-        assert_eq!(resolve_cached_english(Some("body"), Some("fr")), Some("body"));
-    }
-
-    #[test]
-    fn valid_cache_unknown_language_returns_none() {
-        // Unknown code -> language_name_from_code returns None -> not a translation
-        assert_eq!(resolve_cached_english(Some("body"), Some("zz-unknown")), None);
-    }
-
-    #[test]
-    fn uppercase_translation_code_returns_cache() {
-        assert_eq!(resolve_cached_english(Some("body"), Some("FR")), Some("body"));
-    }
-
-    #[test]
-    fn uppercase_english_code_returns_none() {
-        assert_eq!(resolve_cached_english(Some("body"), Some("EN")), None);
-    }
-
-    #[test]
-    fn underscore_locale_variant_returns_none() {
-        // OS locale APIs (notably macOS) may emit "en_GB" with underscore.
-        assert_eq!(resolve_cached_english(Some("body"), Some("en_GB")), None);
     }
 
     #[test]

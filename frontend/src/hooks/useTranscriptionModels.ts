@@ -8,7 +8,7 @@ export interface RawModelInfo {
 }
 
 export interface ModelOption {
-  provider: 'whisper' | 'parakeet';
+  provider: 'whisper' | 'parakeet' | 'cohere';
   name: string;
   displayName: string;
   size_mb: number;
@@ -61,6 +61,23 @@ export function useTranscriptionModels(transcriptModelConfig: TranscriptModelCon
       console.error('Failed to fetch Whisper models:', err);
     }
 
+    // Cohere Transcribe (English), listed first: it is the default engine
+    try {
+      const cohereModels = await invoke<RawModelInfo[]>('cohere_get_available_models');
+      allModels.unshift(
+        ...cohereModels
+          .filter((m) => m.status === 'Available')
+          .map((m) => ({
+            provider: 'cohere' as const,
+            name: m.name,
+            displayName: 'Cohere Transcribe (English)',
+            size_mb: m.size_mb,
+          }))
+      );
+    } catch (err) {
+      console.error('Failed to fetch Cohere models:', err);
+    }
+
     // Fetch Parakeet models
     try {
       const parakeetModels = await invoke<RawModelInfo[]>('parakeet_get_available_models');
@@ -88,7 +105,8 @@ export function useTranscriptionModels(transcriptModelConfig: TranscriptModelCon
     const configuredMatch = allModels.find(
       (m) =>
         (configuredProvider === 'localWhisper' && m.provider === 'whisper' && m.name === configuredModel) ||
-        (configuredProvider === 'parakeet' && m.provider === 'parakeet' && m.name === configuredModel)
+        (configuredProvider === 'parakeet' && m.provider === 'parakeet' && m.name === configuredModel) ||
+        (configuredProvider === 'cohere' && m.provider === 'cohere')
     );
 
     // Only set default model if user hasn't manually selected one

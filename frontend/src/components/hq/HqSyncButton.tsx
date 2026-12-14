@@ -1,25 +1,26 @@
 "use client"
 
-// AIWAH: per-meeting HQ sync status + actions (meeting details toolbar).
+// AIWAH: per-meeting HQ sync state (a small status badge with Retry) and the HQ actions that
+// live in the transcript toolbar's "more" menu.
 
 import { useCallback, useEffect, useState } from "react"
 import { invoke } from "@tauri-apps/api/core"
 import { listen } from "@tauri-apps/api/event"
 import { toast } from "sonner"
-import { CheckCircle2, CloudUpload, AlertTriangle, Loader2, Clock } from "lucide-react"
+import { CheckCircle2, AlertTriangle, Loader2, Clock, RotateCw, Users } from "lucide-react"
 import { Button } from "@/components/ui/button"
+import { Badge, type BadgeTone } from "@/components/ui/badge"
+import { Tooltip } from "@/components/ui/tooltip"
 import { MEETING_TYPES, PLATFORMS } from "@/lib/aiwah/api"
 import { useSidebar } from "@/components/Sidebar/SidebarProvider"
 import {
-  DropdownMenu,
-  DropdownMenuContent,
+  DropdownMenuCheckboxItem,
   DropdownMenuItem,
   DropdownMenuLabel,
   DropdownMenuSeparator,
   DropdownMenuSub,
   DropdownMenuSubContent,
   DropdownMenuSubTrigger,
-  DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
 
 interface SyncRecord {
@@ -32,6 +33,22 @@ interface SyncRecord {
   hqMeetingId: string | null
   attempts: number
   lastError: string | null
+}
+
+/** What HQ did with this recording, and the per-meeting "keep separate" switch. */
+interface CallState {
+  private: boolean
+  /** true: joined a teammate's meeting; null: not sent yet, or HQ did not say. */
+  matched: boolean | null
+  recordingsCount: number | null
+  matchMethod: "conference" | "calendar" | "fuzzy" | null
+}
+
+/** "Joined the team's meeting · 2 recordings", or null when this recording stands alone. */
+export function joinedLabel(call: CallState | null): string | null {
+  if (!call?.matched) return null
+  const n = call.recordingsCount
+  return n && n > 1 ? `Joined the team's meeting · ${n} recordings` : "Joined the team's meeting"
 }
 
 interface SyncEvent {
@@ -58,8 +75,9 @@ const SARVAM_LANGUAGES = [
   { code: "kn", name: "Kannada" },
 ]
 
-export function HqSyncButton({ meetingId }: { meetingId: string }) {
+export function useHqSync(meetingId: string) {
   const [record, setRecord] = useState<SyncRecord | null>(null)
+  const [call, setCall] = useState<CallState | null>(null)
   const [busy, setBusy] = useState(false)
   const { refetchMeetings } = useSidebar()
 
@@ -93,7 +111,25 @@ export function HqSyncButton({ meetingId }: { meetingId: string }) {
     } catch {
       setRecord(null)
     }
+    try {
+      setCall(await invoke<CallState>("hq_get_call_state", { meetingId }))
+    } catch {
+      setCall(null)
+    }
   }, [meetingId])
+
+  const setPrivate = async (value: boolean) => {
+    const before = call
+    setCall((c) => (c ? { ...c, private: value } : c))
+    try {
+      await invoke("hq_set_meeting_private", { meetingId, private: value })
+      toast.success(value ? "Kept separate. Applies the next time it is sent to HQ" : "Can be combined. Applies the next time it is sent to HQ")
+      refresh()
+    } catch (e) {
+      setCall(before)
+      toast.error(String(e))
+    }
+  }
 
   useEffect(() => {
     refresh()
@@ -128,72 +164,116 @@ export function HqSyncButton({ meetingId }: { meetingId: string }) {
     }
   }
 
+  return { record, call, busy, targets, targetsError, loadTargets, updateMeta, sync, setPrivate }
+}
+
+export type HqSync = ReturnType<typeof useHqSync>
+
+const STATUS: Record<string, { label: string; tone: BadgeTone; icon: typeof Clock }> = {
+  synced: { label: "In HQ", tone: "success", icon: CheckCircle2 },
+  failed: { label: "Sync failed", tone: "warning", icon: AlertTriangle },
+  pending: { label: "Queued", tone: "neutral", icon: Clock },
+}
+
+/** Small badge: where this meeting stands in HQ. Nothing is shown until it has been sent. */
+export function HqSyncStatus({ hq }: { hq: HqSync }) {
+  const { record, call, busy, sync } = hq
   const status = record?.status
-  const icon = busy ? <Loader2 className="animate-spin" />
-    : status === "synced" ? <CheckCircle2 className="text-success" />
-    : status === "failed" ? <AlertTriangle className="text-warning" />
-    : status === "pending" ? <Clock className="text-muted-foreground" />
-    : <CloudUpload />
-  const label = busy ? "Syncing" : status === "synced" ? "In HQ" : status === "failed" ? "Sync failed" : status === "pending" ? "Queued" : "Send to HQ"
-  const title = record?.lastError
+  const joined = joinedLabel(call)
+  const shown = busy ? { label: "Syncing", tone: "neutral" as BadgeTone, icon: Loader2 } : status ? STATUS[status] : undefined
+  if (!shown) return null
+  const Icon = shown.icon
+  const joinedBadge = joined && !busy && status === "synced" && (
+    <Tooltip label={joined}>
+      <Badge tone="neutral" size="sm">
+        <Users />
+        <span className="sr-only @[36rem]:not-sr-only">{joined}</span>
+      </Badge>
+    </Tooltip>
+  )
+  const detail = record?.lastError
     ? `Last error: ${record.lastError}`
     : status === "synced"
       ? `Synced to HQ Workshop${record?.mode === "upload" ? " (Sarvam transcription)" : ""}`
-      : "Send this meeting to HQ Workshop → Meetings"
+      : shown.label
 
   return (
-    <DropdownMenu onOpenChange={(open) => { if (open) loadTargets() }}>
-      <DropdownMenuTrigger asChild>
-        <Button size="sm" variant="outline" className="px-2 @[22rem]:px-3 gap-1.5" title={title} disabled={busy}>
-          {icon}
-          <span className="hidden @[22rem]:inline">{label}</span>
-        </Button>
-      </DropdownMenuTrigger>
-      <DropdownMenuContent align="end">
-        <DropdownMenuLabel>HQ Workshop</DropdownMenuLabel>
-        <DropdownMenuItem onSelect={() => sync()}>
-          {status === "synced" ? "Send transcript again" : "Send transcript now"}
-        </DropdownMenuItem>
-        {(["project", "lead"] as const).map((kind) => {
-          const items = (targets ?? []).filter((t) => t.kind === kind)
-          const title = kind === "project" ? "Send to a project" : "Send to a lead"
-          return (
-            <DropdownMenuSub key={kind}>
-              <DropdownMenuSubTrigger>{title}</DropdownMenuSubTrigger>
-              <DropdownMenuSubContent className="max-h-72 max-w-xs overflow-y-auto">
-                {targets === null && !targetsError && <DropdownMenuItem disabled>Loading…</DropdownMenuItem>}
-                {targetsError && <DropdownMenuItem disabled title={targetsError}>Could not load from HQ</DropdownMenuItem>}
-                {targets !== null && items.length === 0 && <DropdownMenuItem disabled>None available</DropdownMenuItem>}
-                {items.map((t) => (
-                  <DropdownMenuItem key={t.id} onSelect={() => sync(undefined, t)} className="truncate">{t.label}</DropdownMenuItem>
-                ))}
-              </DropdownMenuSubContent>
-            </DropdownMenuSub>
-          )
-        })}
-        <DropdownMenuSeparator />
-        <DropdownMenuSub>
-          <DropdownMenuSubTrigger>Move to folder</DropdownMenuSubTrigger>
-          <DropdownMenuSubContent>
-            {FOLDERS.map((f) => (
-              <DropdownMenuItem key={f.id} onSelect={() => updateMeta({ platform: f.id })}>{f.label}</DropdownMenuItem>
-            ))}
-          </DropdownMenuSubContent>
-        </DropdownMenuSub>
-        <DropdownMenuSub>
-          <DropdownMenuSubTrigger>Meeting type</DropdownMenuSubTrigger>
-          <DropdownMenuSubContent>
-            {MEETING_TYPES.map((t) => (
-              <DropdownMenuItem key={t.id} onSelect={() => updateMeta({ meetingType: t.id })}>{t.label}</DropdownMenuItem>
-            ))}
-          </DropdownMenuSubContent>
-        </DropdownMenuSub>
-        <DropdownMenuSeparator />
-        <DropdownMenuLabel className="font-normal">Transcribe the recording with Sarvam</DropdownMenuLabel>
-        {SARVAM_LANGUAGES.map((l) => (
-          <DropdownMenuItem key={l.code} onSelect={() => sync(l.code)}>{l.name}</DropdownMenuItem>
-        ))}
-      </DropdownMenuContent>
-    </DropdownMenu>
+    <>
+      <Tooltip label={detail}>
+        <Badge tone={shown.tone} size="sm">
+          <Icon className={busy ? "motion-safe:animate-spin" : undefined} />
+          <span className="sr-only @[26rem]:not-sr-only">{shown.label}</span>
+        </Badge>
+      </Tooltip>
+      {joinedBadge}
+      {!busy && status === "failed" && (
+        <Tooltip label="Retry sending to HQ">
+          <Button variant="ghost" size="sm" className="px-1.5" aria-label="Retry sending to HQ" onClick={() => sync()}>
+            <RotateCw />
+            <span className="sr-only @[26rem]:not-sr-only">Retry</span>
+          </Button>
+        </Tooltip>
+      )}
+    </>
+  )
+}
+
+/** The HQ actions, as entries of a dropdown menu. */
+export function HqSyncMenuItems({ hq }: { hq: HqSync }) {
+  const { record, call, busy, targets, targetsError, updateMeta, sync, setPrivate } = hq
+  const status = record?.status
+  return (
+    <>
+      <DropdownMenuLabel>HQ Workshop</DropdownMenuLabel>
+      <DropdownMenuItem disabled={busy} onSelect={() => sync()}>
+        {status === "synced" ? "Send transcript again" : "Send to HQ"}
+      </DropdownMenuItem>
+      <DropdownMenuCheckboxItem
+        checked={call?.private ?? false}
+        disabled={busy || !call}
+        onCheckedChange={(v) => setPrivate(v === true)}
+      >
+        Keep separate from teammates' recordings
+      </DropdownMenuCheckboxItem>
+      {(["project", "lead"] as const).map((kind) => {
+        const items = (targets ?? []).filter((t) => t.kind === kind)
+        const title = kind === "project" ? "Send to a project" : "Send to a lead"
+        return (
+          <DropdownMenuSub key={kind}>
+            <DropdownMenuSubTrigger>{title}</DropdownMenuSubTrigger>
+            <DropdownMenuSubContent className="max-h-72 max-w-xs overflow-y-auto">
+              {targets === null && !targetsError && <DropdownMenuItem disabled>Loading…</DropdownMenuItem>}
+              {targetsError && <DropdownMenuItem disabled title={targetsError}>Could not load from HQ</DropdownMenuItem>}
+              {targets !== null && items.length === 0 && <DropdownMenuItem disabled>None available</DropdownMenuItem>}
+              {items.map((t) => (
+                <DropdownMenuItem key={t.id} disabled={busy} onSelect={() => sync(undefined, t)} className="truncate">{t.label}</DropdownMenuItem>
+              ))}
+            </DropdownMenuSubContent>
+          </DropdownMenuSub>
+        )
+      })}
+      <DropdownMenuSeparator />
+      <DropdownMenuSub>
+        <DropdownMenuSubTrigger>Move to folder</DropdownMenuSubTrigger>
+        <DropdownMenuSubContent>
+          {FOLDERS.map((f) => (
+            <DropdownMenuItem key={f.id} onSelect={() => updateMeta({ platform: f.id })}>{f.label}</DropdownMenuItem>
+          ))}
+        </DropdownMenuSubContent>
+      </DropdownMenuSub>
+      <DropdownMenuSub>
+        <DropdownMenuSubTrigger>Meeting type</DropdownMenuSubTrigger>
+        <DropdownMenuSubContent>
+          {MEETING_TYPES.map((t) => (
+            <DropdownMenuItem key={t.id} onSelect={() => updateMeta({ meetingType: t.id })}>{t.label}</DropdownMenuItem>
+          ))}
+        </DropdownMenuSubContent>
+      </DropdownMenuSub>
+      <DropdownMenuSeparator />
+      <DropdownMenuLabel className="font-normal">Transcribe the recording with Sarvam</DropdownMenuLabel>
+      {SARVAM_LANGUAGES.map((l) => (
+        <DropdownMenuItem key={l.code} disabled={busy} onSelect={() => sync(l.code)}>{l.name}</DropdownMenuItem>
+      ))}
+    </>
   )
 }

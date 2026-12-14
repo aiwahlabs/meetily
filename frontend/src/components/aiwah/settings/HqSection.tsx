@@ -77,7 +77,23 @@ export function useHqForm() {
     }
   }
 
-  return { view, loadError, reload: load, baseUrl, setBaseUrl, apiKey, setApiKey, projectId, setProjectId, dirty, save, discard, setAutoSync }
+  // AIWAH: whether HQ may combine this person's recordings with teammates' recordings of the same call.
+  const [combine, setCombineState] = useState<boolean | null>(null)
+  useEffect(() => {
+    hq.getCombineRecordings().then(setCombineState).catch(() => setCombineState(true))
+  }, [])
+  const setCombine = async (enabled: boolean) => {
+    const before = combine
+    setCombineState(enabled)
+    try {
+      setCombineState(await hq.setCombineRecordings(enabled))
+    } catch (e) {
+      setCombineState(before)
+      toast.error(`Could not save: ${msg(e)}`)
+    }
+  }
+
+  return { view, loadError, reload: load, combine, setCombine, baseUrl, setBaseUrl, apiKey, setApiKey, projectId, setProjectId, dirty, save, discard, setAutoSync }
 }
 
 export type HqForm = ReturnType<typeof useHqForm>
@@ -181,6 +197,19 @@ export function HqSection({ form }: { form: HqForm }) {
         keywords={["sync", "upload"]}
       >
         <Switch id="hq-autosync" checked={view.autoSync} onCheckedChange={form.setAutoSync} />
+      </SettingsRow>
+      <SettingsRow
+        label="Combine with teammates' recordings of the same call"
+        htmlFor="hq-combine"
+        description="When several of you record one call, HQ keeps a single meeting. Off: your recordings always stay separate."
+        keywords={["merge", "duplicate", "teammates", "private", "same call"]}
+      >
+        <Switch
+          id="hq-combine"
+          checked={form.combine ?? true}
+          disabled={form.combine === null}
+          onCheckedChange={form.setCombine}
+        />
       </SettingsRow>
       <SettingsRow label="Sync now" description="Send meetings that are still waiting." keywords={["upload", "send", "pending"]}>
         <Button size="sm" variant="outline" onClick={syncNow} loading={syncing} disabled={!view.hasApiKey}>

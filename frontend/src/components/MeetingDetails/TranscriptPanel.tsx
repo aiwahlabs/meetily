@@ -26,9 +26,13 @@ interface TranscriptPanelProps {
   onLoadMore?: () => void;
 
   // Retranscription props
-  meetingId?: string;
+  meetingId: string;
   meetingFolderPath?: string | null;
   onRefetchTranscripts?: () => Promise<void>;
+
+  // AIWAH: full-width reading mode
+  focused?: boolean;
+  onToggleFocus?: () => void;
 }
 
 export function TranscriptPanel({
@@ -49,6 +53,8 @@ export function TranscriptPanel({
   meetingId,
   meetingFolderPath,
   onRefetchTranscripts,
+  focused = false,
+  onToggleFocus,
 }: TranscriptPanelProps) {
   // Convert transcripts to segments if pagination is not used but we want virtualization
   const convertedSegments = useMemo(() => {
@@ -91,17 +97,16 @@ export function TranscriptPanel({
 
   return (
     <div className="flex h-full min-w-0 w-full bg-white flex-col relative @container">
-      {/* Title area */}
-      <div className="p-4 border-b border-gray-200">
-        <TranscriptButtonGroup
-          transcriptCount={usePagination ? (totalCount ?? convertedSegments.length) : (transcripts?.length || 0)}
-          onCopyTranscript={onCopyTranscript}
-          onOpenMeetingFolder={onOpenMeetingFolder}
-          meetingId={meetingId}
-          meetingFolderPath={meetingFolderPath}
-          onRefetchTranscripts={onRefetchTranscripts}
-        />
-      </div>
+      <TranscriptButtonGroup
+        transcriptCount={usePagination ? (totalCount ?? convertedSegments.length) : (transcripts?.length || 0)}
+        onCopyTranscript={onCopyTranscript}
+        onOpenMeetingFolder={onOpenMeetingFolder}
+        meetingId={meetingId}
+        meetingFolderPath={meetingFolderPath}
+        onRefetchTranscripts={onRefetchTranscripts}
+        focused={focused}
+        onToggleFocus={onToggleFocus}
+      />
 
       {/* Transcript content - use virtualized view for better performance */}
       <div className="flex-1 overflow-hidden pb-4">
@@ -120,6 +125,7 @@ export function TranscriptPanel({
           loadedCount={loadedCount}
           onLoadMore={onLoadMore}
           speakerOf={speakerOf}
+          reading={true}
         />
       </div>
 

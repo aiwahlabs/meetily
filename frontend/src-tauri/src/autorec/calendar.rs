@@ -40,6 +40,25 @@ pub struct CalendarEvent {
     pub organizer_email: Option<String>,
     pub self_response: Option<String>,
     pub description: Option<String>,
+    /// All-day event: `start`/`end` are UTC midnight of the first day and the day after the last.
+    #[serde(default)]
+    pub all_day: bool,
+    /// Link that opens the event in Google Calendar.
+    #[serde(default)]
+    pub html_link: Option<String>,
+    /// AIWAH: keys that identify the same call across teammates' calendars.
+    /// Google's iCalUID (the same for every attendee).
+    #[serde(default)]
+    pub ical_uid: Option<String>,
+    /// Series id of a recurring event's occurrence.
+    #[serde(default)]
+    pub recurring_event_id: Option<String>,
+    /// Scheduled start of this occurrence in its series (`originalStartTime`).
+    #[serde(default)]
+    pub original_start: Option<DateTime<Utc>>,
+    /// Meet code (lowercase xxx-xxxx-xxx) or Zoom meeting id of the event's call.
+    #[serde(default)]
+    pub conference_code: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -233,7 +252,7 @@ fn random_string(len: usize) -> String {
 }
 
 /// Minimal SHA-256 (sha2 is only a build-dependency of this crate).
-fn sha256(data: &[u8]) -> [u8; 32] {
+pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98,
         0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
@@ -637,6 +656,11 @@ fn extract_meeting_url(v: &serde_json::Value) -> Option<String> {
 
 /// Convert one Google event JSON into a `CalendarEvent`; `None` for all-day, cancelled or declined.
 fn parse_event(v: &serde_json::Value) -> Option<CalendarEvent> {
+    parse_event_with(v, false)
+}
+
+/// Like `parse_event`, optionally keeping all-day events (the calendar view shows them).
+fn parse_event_with(v: &serde_json::Value, include_all_day: bool) -> Option<CalendarEvent> {
     if v.get("status").and_then(|s| s.as_str()) == Some("cancelled") {
         return None;
     }
@@ -644,8 +668,16 @@ fn parse_event(v: &serde_json::Value) -> Option<CalendarEvent> {
         let s = v.pointer(p)?.as_str()?;
         DateTime::parse_from_rfc3339(s).ok().map(|d| d.with_timezone(&Utc))
     };
-    let start = parse("/start/dateTime")?; // date-only (all-day) has no dateTime
-    let end = parse("/end/dateTime")?;
+    let parse_day = |p: &str| -> Option<DateTime<Utc>> {
+        let d = chrono::NaiveDate::parse_from_str(v.pointer(p)?.as_str()?, "%Y-%m-%d").ok()?;
+        Some(d.and_hms_opt(0, 0, 0)?.and_utc())
+    };
+    let (start, end, all_day) = match (parse("/start/dateTime"), parse("/end/dateTime")) {
+        (Some(s), Some(e)) => (s, e, false),
+        // date-only (all-day) has no dateTime
+        _ if include_all_day => (parse_day("/start/date")?, parse_day("/end/date")?, true),
+        _ => return None,
+    };
 
     let mut attendees = Vec::new();
     let mut self_response = None;
@@ -686,16 +718,29 @@ fn parse_event(v: &serde_json::Value) -> Option<CalendarEvent> {
         .filter(|d| !d.is_empty())
         .map(|d| d.chars().take(MAX_DESCRIPTION_CHARS).collect::<String>());
 
+    let meeting_url = extract_meeting_url(v);
+    let text = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let conference_code = super::platform::conference_code_from_event(
+        v.pointer("/conferenceData/conferenceId").and_then(|x| x.as_str()),
+        meeting_url.as_deref(),
+    );
+
     Some(CalendarEvent {
         id: v.get("id").and_then(|i| i.as_str())?.to_string(),
         title,
         start,
         end,
-        meeting_url: extract_meeting_url(v),
+        meeting_url,
         attendees,
         organizer_email: v.pointer("/organizer/email").and_then(|e| e.as_str()).map(str::to_string),
         self_response,
         description,
+        all_day,
+        html_link: v.get("htmlLink").and_then(|l| l.as_str()).map(str::to_string),
+        ical_uid: text("iCalUID"),
+        recurring_event_id: text("recurringEventId"),
+        original_start: parse("/originalStartTime/dateTime").or_else(|| parse_day("/originalStartTime/date")),
+        conference_code,
     })
 }
 
@@ -703,6 +748,31 @@ pub async fn upcoming_events(
     pool: &SqlitePool,
     from: DateTime<Utc>,
     to: DateTime<Utc>,
+) -> Result<Vec<CalendarEvent>, String> {
+    events_between(pool, from, to, false).await
+}
+
+/// One event by id (instance ids of recurring events work too); `None` if gone or declined.
+pub async fn event_by_id(pool: &SqlitePool, id: &str) -> Result<Option<CalendarEvent>, String> {
+    let token = access_token(pool).await?;
+    let resp = http()?
+        .get(format!("{}/{}", EVENTS_URL, id))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .map_err(|e| format!("Could not reach Google Calendar: {}", e))?;
+    if !resp.status().is_success() {
+        return Ok(None);
+    }
+    let body: serde_json::Value = resp.json().await.map_err(|e| format!("Unexpected Google Calendar response: {}", e))?;
+    Ok(parse_event_with(&body, false))
+}
+
+pub async fn events_between(
+    pool: &SqlitePool,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+    include_all_day: bool,
 ) -> Result<Vec<CalendarEvent>, String> {
     let token = access_token(pool).await?;
     let client = http()?;
@@ -739,7 +809,7 @@ pub async fn upcoming_events(
             .await
             .map_err(|e| format!("Unexpected Google Calendar response: {}", e))?;
         if let Some(items) = body.get("items").and_then(|i| i.as_array()) {
-            events.extend(items.iter().filter_map(parse_event));
+            events.extend(items.iter().filter_map(|i| parse_event_with(i, include_all_day)));
         }
         page_token = body.get("nextPageToken").and_then(|t| t.as_str()).map(str::to_string);
         if page_token.is_none() {
@@ -863,6 +933,19 @@ pub mod commands {
         let hours = hours_ahead.unwrap_or(24).clamp(1, 24 * 31);
         upcoming_events(state.db_manager.pool(), now - ChronoDuration::hours(1), now + ChronoDuration::hours(hours)).await
     }
+
+    /// Events (timed and all-day) between two instants, for the Calendar page's week/month views.
+    #[tauri::command]
+    pub async fn calendar_list_range(
+        state: tauri::State<'_, AppState>,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> Result<Vec<CalendarEvent>, String> {
+        if end <= start || end - start > ChronoDuration::days(100) {
+            return Err("Choose a date range of up to 100 days.".to_string());
+        }
+        events_between(state.db_manager.pool(), start, end, true).await
+    }
 }
 
 #[cfg(test)]
@@ -946,6 +1029,60 @@ mod tests {
         assert_eq!(e.title, "(No title)");
         assert_eq!(e.self_response.as_deref(), Some("accepted"));
         assert_eq!(e.attendees.len(), 2);
+        assert!(!e.all_day);
+    }
+
+    #[test]
+    fn all_day_only_when_asked() {
+        let v = json!({"id": "x", "summary": "Holiday", "start": {"date": "2026-11-20"}, "end": {"date": "2026-11-21"},
+            "htmlLink": "https://www.google.com/calendar/event?eid=abc"});
+        assert!(parse_event(&v).is_none());
+        let e = parse_event_with(&v, true).unwrap();
+        assert!(e.all_day);
+        assert_eq!(e.start.to_rfc3339(), "2026-11-20T00:00:00+00:00");
+        assert_eq!(e.end.to_rfc3339(), "2026-11-21T00:00:00+00:00");
+        assert_eq!(e.html_link.as_deref(), Some("https://www.google.com/calendar/event?eid=abc"));
+    }
+
+    #[test]
+    fn call_keys_from_google() {
+        let e = parse_event(&ev(json!({
+            "iCalUID": "abc123@google.com",
+            "recurringEventId": "abc123",
+            "originalStartTime": {"dateTime": "2026-11-20T10:00:00+05:30", "timeZone": "Asia/Kolkata"},
+            "hangoutLink": "https://meet.google.com/aaa-bbbb-ccc",
+            "conferenceData": {"conferenceId": "xyz-wxyz-xyz", "entryPoints": [
+                {"entryPointType": "video", "uri": "https://meet.google.com/xyz-wxyz-xyz"}]}
+        })))
+        .unwrap();
+        assert_eq!(e.ical_uid.as_deref(), Some("abc123@google.com"));
+        assert_eq!(e.recurring_event_id.as_deref(), Some("abc123"));
+        assert_eq!(e.original_start.unwrap().to_rfc3339(), "2026-11-20T04:30:00+00:00");
+        // conferenceData.conferenceId wins over the link.
+        assert_eq!(e.conference_code.as_deref(), Some("xyz-wxyz-xyz"));
+
+        // An all-day original start is read as UTC midnight of that day.
+        let d = parse_event(&ev(json!({"originalStartTime": {"date": "2026-11-20"}}))).unwrap();
+        assert_eq!(d.original_start.unwrap().to_rfc3339(), "2026-11-20T00:00:00+00:00");
+    }
+
+    #[test]
+    fn conference_code_falls_back_to_the_meet_link() {
+        let e = parse_event(&ev(json!({"hangoutLink": "https://meet.google.com/aaa-bbbb-ccc"}))).unwrap();
+        assert_eq!(e.conference_code.as_deref(), Some("aaa-bbbb-ccc"));
+        let z = parse_event(&ev(json!({"location": "https://acme.zoom.us/j/123456789?pwd=x"}))).unwrap();
+        assert_eq!(z.conference_code.as_deref(), Some("123456789"));
+        let none = parse_event(&ev(json!({}))).unwrap();
+        assert!(none.ical_uid.is_none() && none.recurring_event_id.is_none());
+        assert!(none.original_start.is_none() && none.conference_code.is_none());
+    }
+
+    #[test]
+    fn cached_events_without_call_keys_still_load() {
+        let old = json!({"id": "e1", "title": "Sync", "start": "2026-11-20T04:30:00Z", "end": "2026-11-20T05:30:00Z",
+            "meetingUrl": null, "attendees": [], "organizerEmail": null, "selfResponse": null, "description": null});
+        let e: CalendarEvent = serde_json::from_value(old).unwrap();
+        assert!(e.ical_uid.is_none() && e.conference_code.is_none() && e.original_start.is_none());
     }
 
     #[test]

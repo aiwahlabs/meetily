@@ -74,3 +74,15 @@ For audio changes, start in the relevant subsystem:
 Local speech recognition is implemented through the Whisper and Parakeet providers under [audio/transcription/](../frontend/src-tauri/src/audio/transcription/). Whisper model discovery, downloads, loading, and cached context are managed by [whisper_engine.rs](../frontend/src-tauri/src/whisper_engine/whisper_engine.rs).
 
 Model directories and acceleration behavior depend on application configuration and the compiled backend. Use the current initialization and loading code as the source of truth rather than hardcoding storage paths or assuming runtime GPU fallback. See the [build instructions](BUILDING.md) and [GPU acceleration guide](GPU_ACCELERATION.md) for platform setup.
+
+### Aiwah Minutes: transcription happens after the call
+
+Nothing is transcribed during a recording. The pipeline still mixes microphone and system audio into the saved recording and keeps the me/them loudness timeline ([speakers.rs](../frontend/src-tauri/src/autorec/speakers.rs)), but VAD and the live workers are off and no speech model is loaded.
+
+When the recording is saved, `hq::on_meeting_saved` runs, in the background and whether or not the meeting page is open:
+
+1. [router.rs](../frontend/src-tauri/src/autorec/router.rs) tracks the meeting's state (`pending`, `detecting`, `transcribing`, `done`, `failed`; the failure is stored so Retry survives a restart) and calls the shared job in [post_transcribe.rs](../frontend/src-tauri/src/audio/post_transcribe.rs), also used by re-transcribe and audio import.
+2. The job decodes the audio, finds speech with VAD, and picks the engine. The meeting language picker decides when it names a language; otherwise Whisper base identifies the language over several 30 s windows of speech across the recording, and an Indian language that wins at least a quarter of them routes the meeting to Sarvam.
+3. English and other languages: Cohere Transcribe 2.0 nano on this device. Indian languages: Sarvam Saaras (`saaras:v4`, `mode=translate`) in at most 25 s chunks that do not cross a mic/system side change, written in English ([sarvam.rs](../frontend/src-tauri/src/speech_models/sarvam.rs)). Keys come from `AIWAH_SARVAM_KEYS` (comma or newline separated) at build time and all work at once: each request goes to the usable key with the fewest requests in flight (two per key, 4 to 10 in all); per-key usage is counted locally.
+4. Then speaker labels, the summary (`summary::commands::start_auto_summary`), and the HQ sync queue.
+
