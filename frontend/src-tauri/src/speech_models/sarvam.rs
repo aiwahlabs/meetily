@@ -1,7 +1,8 @@
 //! AIWAH: Sarvam Saaras (cloud) speech-to-text for Indian-language meetings, written in English.
 //!
 //! One REST call per chunk of at most 25 s (`POST /speech-to-text`, model `saaras:v4`,
-//! `mode=translate`). Keys are compiled in from `AIWAH_SARVAM_KEYS` and all work at once: each
+//! `mode=translate`). Keys are compiled in (build.rs: `AIWAH_SARVAM_KEYS` or the git-ignored
+//! `keys/sarvam.txt`) and all work at once: each
 //! request goes to the usable key with the fewest requests in flight. A key that is invalid
 //! (401/403), out of credits (402) or rate limited (429) is skipped for the rest of the session
 //! (a rate limit only for a minute).
@@ -52,9 +53,9 @@ pub fn parse_keys(raw: &str) -> Vec<String> {
     out
 }
 
-/// Keys compiled into this build (`AIWAH_SARVAM_KEYS` at build time).
+/// Keys compiled into this build (written by build.rs).
 pub fn compiled_keys() -> Vec<String> {
-    parse_keys(option_env!("AIWAH_SARVAM_KEYS").unwrap_or(""))
+    parse_keys(include_str!(concat!(env!("OUT_DIR"), "/sarvam_keys.txt")))
 }
 
 /// Last four characters, the only part of a key ever shown or stored.
