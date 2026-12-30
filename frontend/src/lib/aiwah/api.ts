@@ -277,8 +277,17 @@ export interface MeetingSummary {
   created_at?: string
 }
 
+/** How long a meeting was recorded for, and when recording began. */
+export interface MeetingTiming {
+  meetingId: string
+  durationSeconds: number | null
+  /** ISO 8601. Null for meetings saved before this was kept. */
+  startedAt: string | null
+}
+
 export const meetings = {
   list: () => invoke<MeetingSummary[]>("api_get_meetings"),
+  timings: () => invoke<MeetingTiming[]>("aiwah_meeting_timings"),
   meta: () => invoke<MeetingMeta[]>("autorec_list_meeting_meta"),
   updateMeta: (meetingId: string, patch: { platform?: Platform; meetingType?: MeetingType }) =>
     invoke<void>("autorec_update_meeting_meta", { meetingId, ...patch }),
@@ -361,7 +370,25 @@ export interface HqSettingsView {
   userName: string | null
 }
 
+/** Where a meeting stands in the HQ upload queue. */
+export interface HqSyncRecord {
+  meetingId: string
+  status: "pending" | "synced" | "failed" | "skipped"
+  lastError: string | null
+}
+
+/** The project and lead an uploaded meeting sits under in HQ. */
+export interface HqLink {
+  meetingId: string
+  project: string | null
+  lead: string | null
+}
+
 export const hq = {
+  syncRecords: () => invoke<HqSyncRecord[]>("hq_get_sync_status"),
+  /** Asks HQ, so it takes a moment. A meeting HQ could not answer for is left out. */
+  meetingLinks: () => invoke<HqLink[]>("hq_meeting_links"),
+  onSyncChange: (cb: () => void): Promise<UnlistenFn> => listen("hq-sync-status", () => cb()),
   getSettings: () => invoke<HqSettingsView>("hq_get_settings"),
   /** apiKey: undefined keeps the stored key, "" clears it. Verifies the key against HQ. */
   saveSettings: (settings: { baseUrl?: string; apiKey?: string; autoSync?: boolean; defaultProjectId?: string }) =>

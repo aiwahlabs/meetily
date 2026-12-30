@@ -921,6 +921,8 @@ pub fn run() {
             autorec::calendar::commands::calendar_list_events,
             autorec::calendar::commands::calendar_list_range,
             hq::commands::hq_get_sync_status,
+            hq::overview::aiwah_meeting_timings,
+            hq::overview::hq_meeting_links,
             hq::commands::hq_get_combine_recordings,
             hq::commands::hq_set_combine_recordings,
             hq::commands::hq_set_meeting_private,

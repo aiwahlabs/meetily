@@ -12,6 +12,7 @@
 //! Transcript content is never logged.
 
 pub mod commands;
+pub mod overview;
 
 use crate::state::AppState;
 use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};

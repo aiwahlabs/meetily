@@ -1,21 +1,49 @@
 'use client'
 
-// AIWAH: all meetings, grouped by day, filterable by call platform folder.
+// AIWAH: all meetings, grouped by day, filterable by call platform folder. Each shows its
+// time and length, who was invited, and where it sits in HQ.
 
 import { Suspense, useCallback, useEffect, useMemo, useState } from 'react'
 import { useRouter, useSearchParams } from 'next/navigation'
 import { invoke } from '@tauri-apps/api/core'
 import { toast } from 'sonner'
 import { Mic } from 'lucide-react'
-import { MeetingList, type MeetingRow } from '@/components/aiwah/meetings/MeetingList'
+import { MeetingList, type HqState, type MeetingRow } from '@/components/aiwah/meetings/MeetingList'
+import { useMeetingOverview } from '@/components/aiwah/meetings/useMeetingOverview'
 import { SearchInput } from '@/components/ui/input'
 import { SegmentedControl } from '@/components/ui/segmented-control'
 import { Skeleton } from '@/components/ui/state'
 import { EmptyState } from '@/components/ui/empty-states'
-import { meetings as meetingsApi, PLATFORMS, type MeetingSummary, type MeetingType, type Platform } from '@/lib/aiwah/api'
+import {
+  meetings as meetingsApi,
+  PLATFORMS,
+  type HqLink,
+  type HqSyncRecord,
+  type MeetingSummary,
+  type MeetingTiming,
+  type MeetingType,
+  type Platform,
+} from '@/lib/aiwah/api'
 import { useSidebar } from '@/components/Sidebar/SidebarProvider'
 import { folderLabel, folderOf, isPlatform, useMeetingMeta } from '@/components/Sidebar/meetingFolders'
 import Analytics from '@/lib/analytics'
+
+/** Recording start and length. A meeting is saved when its recording ends, so without a
+ *  kept start time it is the saved time less the length. */
+function when(createdAt: string | undefined, timing: MeetingTiming | undefined) {
+  const durationSeconds = timing?.durationSeconds
+  if (timing?.startedAt) return { startedAt: timing.startedAt, durationSeconds }
+  if (!createdAt) return { durationSeconds }
+  const startedAt = new Date(new Date(createdAt).getTime() - (durationSeconds ?? 0) * 1000).toISOString()
+  return { startedAt, durationSeconds }
+}
+
+function hqState(record: HqSyncRecord | undefined, link: HqLink | undefined): HqState {
+  if (record?.status === 'synced') return { state: 'added', link }
+  if (record?.status === 'pending') return { state: 'waiting' }
+  if (record?.status === 'failed') return { state: 'failed', reason: record.lastError }
+  return { state: 'absent' }
+}
 
 function MeetingsView() {
   const router = useRouter()
@@ -39,6 +67,7 @@ function MeetingsView() {
   const [query, setQuery] = useState('')
   const [metaTick, setMetaTick] = useState(0)
   const meta = useMeetingMeta(`${sidebarMeetings.length}-${metaTick}`)
+  const { timings, sync, links } = useMeetingOverview(sidebarMeetings)
 
   const load = useCallback(async () => {
     try {
@@ -99,11 +128,13 @@ function MeetingsView() {
       visible.map((m) => ({
         id: m.id,
         title: m.title || 'Untitled meeting',
-        createdAt: m.created_at,
+        ...when(m.created_at, timings[m.id]),
         platform: folderOf(meta[m.id]),
         meetingType: meta[m.id]?.meetingType,
+        attendees: meta[m.id]?.attendees ?? [],
+        hq: hqState(sync[m.id], links[m.id]),
       })),
-    [visible, meta],
+    [visible, meta, timings, sync, links],
   )
 
   const setFolder = (v: string) => {
@@ -157,7 +188,7 @@ function MeetingsView() {
 
   return (
     <div className="flex h-screen flex-col bg-background">
-      <div className="mx-auto flex w-full max-w-3xl flex-col gap-4 px-8 pt-10 pb-3">
+      <div className="mx-auto flex w-full max-w-4xl flex-col gap-4 px-8 pt-10 pb-3">
         <div className="flex items-end justify-between gap-4">
           <div>
             <h1 className="font-display text-2xl font-semibold tracking-tight text-foreground">Meetings</h1>
@@ -181,7 +212,7 @@ function MeetingsView() {
         )}
       </div>
 
-      <div className="mx-auto min-h-0 w-full max-w-3xl flex-1 px-6">
+      <div className="mx-auto min-h-0 w-full max-w-4xl flex-1 px-6">
         {empty ? (
           searching ? (
             <EmptyState

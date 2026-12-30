@@ -14,13 +14,28 @@
     { id: "m-5", title: "WhatsApp call 18 Nov 11:02", created_at: iso(-60 * 75) },
     { id: "m-6", title: "CRM demo — 8point", created_at: iso(-60 * 24 * 6) },
   ];
+  const guest = (email, name, response = "accepted", isSelf = false) => ({ email, name, isSelf, response, isOrganizer: isSelf });
+  const me = guest("darani@aiwahlabs.com", "Darani S", "accepted", true);
   const meta = [
-    { meetingId: "m-1", platform: "google_meet", meetingType: "discovery", source: "calendar", attendees: [] },
-    { meetingId: "m-2", platform: "google_meet", meetingType: "hiring", source: "prompt", attendees: [] },
+    { meetingId: "m-1", platform: "google_meet", meetingType: "discovery", source: "calendar", attendees: [me, guest("colleague@example.com", null), guest("hello@tours.example.com", "Fayeda"), guest("ops@tours.example.com", null, "needsAction")] },
+    { meetingId: "m-2", platform: "google_meet", meetingType: "hiring", source: "calendar", attendees: [me, guest("asha.r@example.com", "Asha R")] },
     { meetingId: "m-3", platform: "slack", meetingType: "internal", source: "prompt", attendees: [] },
-    { meetingId: "m-4", platform: "google_meet", meetingType: "internal", source: "calendar", attendees: [] },
+    { meetingId: "m-4", platform: "google_meet", meetingType: "internal", source: "calendar", attendees: [me, guest("colleague@example.com", "Sam K"), guest("asha@example.com", "Asha R"), guest("rahul@example.com", "Rahul M", "declined"), guest("nisha@example.com", "Nisha")] },
     { meetingId: "m-5", platform: "whatsapp", meetingType: "client", source: "prompt", attendees: [] },
-    { meetingId: "m-6", platform: "zoom", meetingType: "demo", source: "manual", attendees: [] },
+    { meetingId: "m-6", platform: "zoom", meetingType: "demo", source: "calendar", attendees: [me, guest("priya@client.example.com", "Priya S"), guest("vikram@client.example.com", "Vikram", "tentative")] },
+  ];
+  const timings = [["m-1", 39], ["m-2", 27], ["m-3", 11], ["m-4", 48], ["m-5", 6], ["m-6", 72]].map(([meetingId, mins]) => ({ meetingId, durationSeconds: mins * 60, startedAt: null }));
+  const syncRecords = [
+    { meetingId: "m-1", status: "synced" },
+    { meetingId: "m-2", status: "synced" },
+    { meetingId: "m-3", status: "pending" },
+    { meetingId: "m-4", status: "synced" },
+    { meetingId: "m-5", status: "failed", lastError: "Meeting has no transcript text to sync" },
+  ];
+  const hqLinks = [
+    { meetingId: "m-1", project: null, lead: "AL00 — Sample booking CRM" },
+    { meetingId: "m-2", project: null, lead: null },
+    { meetingId: "m-4", project: "HQ Workshop", lead: null },
   ];
   const events = [
     { id: "e-1", title: "Discovery call — Kerala City Hall", start: iso(25), end: iso(55), meetingUrl: "https://meet.google.com/abc-defg-hij", attendees: [{ email: "darani@aiwahlabs.com", name: "Darani S", isSelf: true, response: "accepted", isOrganizer: false }, { email: "abil@aiwahlabs.com", name: "Abilshan", isSelf: false, response: "accepted", isOrganizer: true }, { email: "anil@keralacity.gov.in", name: "Anil Kumar", isSelf: false, response: "accepted", isOrganizer: false }, { email: "meera@keralacity.gov.in", name: "Meera Nair", isSelf: false, response: "tentative", isOrganizer: false }, { email: "intern@keralacity.gov.in", name: null, isSelf: false, response: "needsAction", isOrganizer: false }] },
@@ -93,7 +108,9 @@
     autorec_get_floating_state: () => state.floating ?? { mode: "idle" },
     autorec_get_prompt_state: () => state.prompt ?? null,
     hq_get_settings: () => ({ baseUrl: "https://hq-api.aiwahconnect.com", hasApiKey: true, apiKeyHint: "xchg_…9f2a", autoSync: true, defaultProjectId: null, userEmail: "darani@aiwahlabs.com", userName: "Darani" }),
-    hq_get_sync_status: () => [],
+    hq_get_sync_status: () => syncRecords,
+    hq_meeting_links: () => hqLinks,
+    aiwah_meeting_timings: () => timings,
     is_recording: () => false,
     get_transcript_history: () => [],
     api_get_transcript_config: () => ({ provider: "cohere", model: "cohere-transcribe-2.0-nano-int8" }),
