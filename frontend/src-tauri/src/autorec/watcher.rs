@@ -369,6 +369,9 @@ fn place<R: Runtime>(w: &tauri::WebviewWindow<R>, monitor: Option<&tauri::Monito
 /// collection behaviour. A non-activating `NSPanel` does, so the (tao) window is switched to
 /// an `NSPanel` subclass once, the same way the tauri-nspanel plugin does it. The panel never
 /// becomes key or main, so the call app keeps focus. Safe to call repeatedly. No-op elsewhere.
+///
+/// A window that has been through this must only be hidden, never closed or destroyed. Changing
+/// the class drops WebKit's observers on the window, and removing them on close throws.
 fn pin_to_all_spaces<R: Runtime>(app: &AppHandle<R>) {
     if let Some(w) = app.get_webview_window(FLOATING_LABEL) {
         pin_window(&w);

@@ -158,10 +158,11 @@ fn place_all<R: Runtime>(app: &AppHandle<R>, monitors: &[tauri::Monitor]) {
         };
         let _ = w.set_position(PhysicalPosition::new(x, y));
     }
-    // Screens that went away.
+    // Screens that went away: hide their boxes, never close them. `pin_window` has changed the
+    // window's class, and closing such a window throws an Objective-C exception that quits the app.
     for w in pill_windows(app) {
         if !owners.contains_key(w.label()) {
-            let _ = w.close();
+            let _ = w.hide();
         }
     }
 }
@@ -190,6 +191,10 @@ pub fn sync<R: Runtime>(app: &AppHandle<R>, want: PillState) {
     }
 
     let monitors = monitors(app);
+    // Lid closed with no other screen: nowhere to draw, so leave the boxes as they are.
+    if monitors.is_empty() {
+        return;
+    }
     let layout = monitors.iter().map(monitor_key).collect::<Vec<_>>().join(";");
     let relayout = LAYOUT.lock().map(|g| *g != layout).unwrap_or(true);
     if !SHOWN.load(Ordering::SeqCst) || relayout {
@@ -199,7 +204,9 @@ pub fn sync<R: Runtime>(app: &AppHandle<R>, want: PillState) {
             *g = layout;
         }
     }
-    for w in pill_windows(app) {
+    // Only the screens that are here now; a box kept for an unplugged screen stays hidden.
+    let owners = OWNERS.lock().ok().and_then(|g| g.clone()).unwrap_or_default();
+    for w in pill_windows(app).into_iter().filter(|w| owners.contains_key(w.label())) {
         let _ = w.set_always_on_top(true);
         if !SHOWN.load(Ordering::SeqCst) || relayout {
             let _ = w.show();
