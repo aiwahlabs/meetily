@@ -6,7 +6,7 @@
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { motion, useReducedMotion } from "framer-motion"
-import { Check, Loader2, MoreHorizontal, Square, AppWindow, BellOff } from "lucide-react"
+import { AppWindow, BellOff, Loader2, Mic, MoreHorizontal, Square, X } from "lucide-react"
 import { Button, IconButton } from "@/components/ui/button"
 import {
   DropdownMenu,
@@ -15,13 +15,14 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
 import { PlatformIcon } from "@/components/aiwah/PlatformIcon"
+import { POPUP_SURFACE, PopupCard } from "@/components/aiwah/PopupCard"
 import { floating, type FloatingAction, type FloatingState } from "@/lib/aiwah/api"
 import { cn } from "@/lib/utils"
 
-const MARGIN = 8 // transparent margin around the card, for the shadow
-const CARD = "relative overflow-hidden rounded-2xl border border-border bg-card text-foreground shadow-float"
+// Transparent space around the bar, so its shadow is not cut off by the window edge.
+const MARGIN = { top: 10, side: 16, bottom: 28 }
 // Extra room while the overflow menu is open, so the (portaled) menu is not clipped by the window.
-const MENU_ROOM = 120
+const MENU_ROOM = 130
 
 const act = (a: FloatingAction) => {
   floating.act(a).catch((e) => console.error("floating action failed", e))
@@ -68,26 +69,46 @@ function SlideIn({ children }: { children: React.ReactNode }) {
   )
 }
 
-/** 2px hairline at the bottom of the card that shrinks until the pop-up expires. */
-function Countdown({ expiresAt }: { expiresAt: string | null }) {
+/** Close button. When the pop-up expires on its own, a thin ring around it runs down the time left. */
+function Close({ label, expiresAt }: { label: string; expiresAt: string | null }) {
   const reduce = useReducedMotion()
   const [span] = useState(() => {
     const end = expiresAt ? Date.parse(expiresAt) : NaN
     return Number.isNaN(end) ? null : { end, total: Math.max(1, end - Date.now()) }
   })
-  if (!span || reduce) return null
-  const remaining = Math.max(0, span.end - Date.now())
+  const remaining = span ? Math.max(0, span.end - Date.now()) : 0
   return (
-    <div aria-hidden className="absolute inset-x-0 bottom-0 h-0.5 bg-transparent">
-      <motion.div
-        className="h-full bg-primary/50"
-        initial={{ width: "100%" }}
-        animate={{ width: "0%" }}
-        transition={{ duration: remaining / 1000, ease: "linear" }}
-      />
-    </div>
+    <span className="relative flex size-8 shrink-0 items-center justify-center">
+      <IconButton
+        size="sm"
+        shape="pill"
+        label={label}
+        title={label}
+        onClick={() => act("dismiss")}
+        className="text-muted-foreground"
+      >
+        <X />
+      </IconButton>
+      {span && !reduce && (
+        <svg aria-hidden viewBox="0 0 32 32" className="pointer-events-none absolute inset-0 size-8 -rotate-90 text-primary">
+          <motion.circle
+            cx="16"
+            cy="16"
+            r="15"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.5"
+            initial={{ pathLength: remaining / span.total }}
+            animate={{ pathLength: 0 }}
+            transition={{ duration: remaining / 1000, ease: "linear" }}
+          />
+        </svg>
+      )}
+    </span>
   )
 }
+
+const ACTION = "px-4 active:scale-[0.97]"
 
 // ── prompt ─────────────────────────────────────────────────────────────────────
 
@@ -95,14 +116,8 @@ function Prompt({ s, onMenuOpen }: { s: FloatingState; onMenuOpen: (open: boolea
   const calendar = s.kind === "calendar"
   const canJoin = calendar && !!s.meetingUrl
   const primary: FloatingAction = canJoin ? "join" : "record"
-  const primaryLabel = canJoin ? "Join & record" : "Start recording"
+  const primaryLabel = canJoin ? "Join & record" : "Record"
   const who = s.appName || s.platformLabel || "this app"
-  const primaryRef = useRef<HTMLButtonElement>(null)
-
-  useEffect(() => {
-    primaryRef.current?.focus({ preventScroll: true })
-  }, [])
-
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -120,77 +135,60 @@ function Prompt({ s, onMenuOpen }: { s: FloatingState; onMenuOpen: (open: boolea
     return () => window.removeEventListener("keydown", onKey)
   }, [primary])
 
-  const time = formatTime(s.startsAt)
   const people = s.attendeeCount > 0 ? `${s.attendeeCount} ${s.attendeeCount === 1 ? "person" : "people"}` : null
+  const headline = s.headline ?? "Call detected"
 
+  // A calendar meeting leads with its name; a detected call leads with what was detected.
+  let title = headline
   let sub: string
   if (calendar) {
-    sub = [s.title, time, people].filter(Boolean).join(" · ")
+    const when = headline.replace(/^Meeting /, "")
+    const whenText = when.charAt(0).toUpperCase() + when.slice(1)
+    title = s.title || headline
+    sub = [s.title ? whenText : null, formatTime(s.startsAt), people].filter(Boolean).join(" · ")
   } else {
-    sub = `${who} is using your microphone`
-    if (s.title) sub += ` · ${s.title}`
+    sub = s.title ? `${s.title} · ${who}` : `${who} is using your microphone`
   }
 
   return (
     <SlideIn>
-      <div className={cn(CARD, "w-[360px]")} role="dialog" aria-label={s.headline ?? "Call detected"}>
-        <span
-          aria-hidden
-          className={cn("absolute inset-y-0 left-0 w-[3px]", calendar && "bg-primary")}
-          style={
-            calendar
-              ? undefined
-              : {
-                  backgroundImage:
-                    "repeating-linear-gradient(to bottom, var(--primary) 0 6px, transparent 6px 10px)",
-                }
-          }
-        />
-        <div className="px-4 pb-4 pl-5 pt-3.5">
-          <div className="flex items-center gap-3">
-            <PlatformIcon platform={s.platform} size={36} />
-            <div className="min-w-0 flex-1">
-              <p className="truncate text-title font-semibold leading-tight">{s.headline ?? "Call detected"}</p>
-              <p className="mt-0.5 truncate text-meta text-muted-foreground" title={sub}>
-                {sub}
-              </p>
-            </div>
-          </div>
-          <div className="mt-3.5 flex items-center gap-2">
-            <Button ref={primaryRef} size="sm" onClick={() => act(primary)}>
+      <PopupCard
+        role="dialog"
+        label={headline}
+        title={title}
+        subtitle={sub}
+        actions={
+          <>
+            <Button size="sm" shape="pill" className={ACTION} onClick={() => act(primary)}>
               {primaryLabel}
             </Button>
-            {canJoin && (
-              <Button size="sm" variant="outline" onClick={() => act("record")}>
-                Record only
-              </Button>
-            )}
-            <Button size="sm" variant="ghost" className="text-muted-foreground" onClick={() => act("dismiss")}>
-              Not now
-            </Button>
-            <div className="ml-auto">
-              <DropdownMenu onOpenChange={onMenuOpen}>
-                <DropdownMenuTrigger asChild>
-                  <IconButton size="sm" label="More options">
-                    <MoreHorizontal />
-                  </IconButton>
-                </DropdownMenuTrigger>
-                <DropdownMenuContent align="end">
-                  <DropdownMenuItem onSelect={() => act("mute_app")}>
-                    <BellOff />
-                    {`Don't ask for ${s.appName || s.platformLabel || "this app"}`}
+            <DropdownMenu onOpenChange={onMenuOpen}>
+              <DropdownMenuTrigger asChild>
+                <IconButton size="sm" shape="pill" label="More options" className="text-muted-foreground">
+                  <MoreHorizontal />
+                </IconButton>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end">
+                {canJoin && (
+                  <DropdownMenuItem onSelect={() => act("record")}>
+                    <Mic />
+                    Record only
                   </DropdownMenuItem>
-                  <DropdownMenuItem onSelect={() => act("open")}>
-                    <AppWindow />
-                    Open Aiwah Minutes
-                  </DropdownMenuItem>
-                </DropdownMenuContent>
-              </DropdownMenu>
-            </div>
-          </div>
-        </div>
-        <Countdown key={s.expiresAt ?? "none"} expiresAt={s.expiresAt} />
-      </div>
+                )}
+                <DropdownMenuItem onSelect={() => act("mute_app")}>
+                  <BellOff />
+                  {`Don't ask for ${s.appName || s.platformLabel || "this app"}`}
+                </DropdownMenuItem>
+                <DropdownMenuItem onSelect={() => act("open")}>
+                  <AppWindow />
+                  Open Aiwah Minutes
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+            <Close key={s.expiresAt ?? "none"} label="Not now" expiresAt={s.expiresAt} />
+          </>
+        }
+      />
     </SlideIn>
   )
 }
@@ -200,13 +198,11 @@ function Prompt({ s, onMenuOpen }: { s: FloatingState; onMenuOpen: (open: boolea
 function Starting({ s }: { s: FloatingState }) {
   return (
     <SlideIn>
-      <div className={cn(CARD, "flex w-[300px] items-center gap-3 px-4 py-3")} role="status">
-        <Loader2 className="size-4 shrink-0 animate-spin text-primary" aria-hidden />
-        <div className="min-w-0">
-          <p className="text-body font-medium leading-tight">Starting recording…</p>
-          {s.title && <p className="mt-0.5 truncate text-meta text-muted-foreground">{s.title}</p>}
-        </div>
-      </div>
+      <PopupCard
+        title="Starting recording…"
+        subtitle={s.title}
+        actions={<Loader2 className="mr-3 size-4 animate-spin text-primary" aria-hidden />}
+      />
     </SlideIn>
   )
 }
@@ -224,7 +220,7 @@ function Recording({ s }: { s: FloatingState }) {
   return (
     <SlideIn>
       <div className="w-[320px]">
-        <div className={cn(CARD, "flex h-10 items-center gap-2.5 rounded-full p-1.5 pl-3.5")} role="status">
+        <div className={cn(POPUP_SURFACE, "flex h-10 items-center gap-2.5 p-1.5 pl-3.5 shadow-float")} role="status">
           <span className="relative flex size-2.5 shrink-0" aria-hidden>
             <span className="absolute inline-flex size-full rounded-full bg-destructive opacity-60 motion-safe:animate-ping" />
             <span className="relative inline-flex size-2.5 rounded-full bg-destructive" />
@@ -255,7 +251,7 @@ function Recording({ s }: { s: FloatingState }) {
             initial={{ opacity: 0, y: -4 }}
             animate={{ opacity: 1, y: 0 }}
             transition={{ duration: 0.18 }}
-            className="mt-1.5 rounded-xl border border-border bg-card px-3 py-1.5 shadow-float"
+            className={cn(POPUP_SURFACE, "mt-1.5 px-3 py-1.5 shadow-float")}
           >
             {showConsent && (
               <p className="text-meta font-medium text-warning">Let everyone know this call is recorded.</p>
@@ -288,29 +284,18 @@ function Saved({ s }: { s: FloatingState }) {
 
   return (
     <SlideIn>
-      <div className={cn(CARD, "w-[360px] px-4 py-3.5")} role="status">
-        <div className="flex items-center gap-3">
-          <span className="flex size-9 shrink-0 items-center justify-center rounded-full bg-success-soft text-success">
-            <Check className="size-[18px]" strokeWidth={2.4} aria-hidden />
-          </span>
-          <div className="min-w-0 flex-1">
-            <p className="text-title font-semibold leading-tight">Saved to Aiwah Minutes</p>
-            {s.title && (
-              <p className="mt-0.5 truncate text-meta text-muted-foreground" title={s.title}>
-                {s.title}
-              </p>
-            )}
-          </div>
-        </div>
-        <div className="mt-3.5 flex items-center gap-2">
-          <Button size="sm" onClick={() => act("open_meeting")}>
-            Open notes
-          </Button>
-          <Button size="sm" variant="ghost" className="text-muted-foreground" onClick={() => act("dismiss")}>
-            Close
-          </Button>
-        </div>
-      </div>
+      <PopupCard
+        title="Recording saved"
+        subtitle={s.title}
+        actions={
+          <>
+            <Button size="sm" shape="pill" className={ACTION} onClick={() => act("open_meeting")}>
+              Open notes
+            </Button>
+            <Close key={s.expiresAt ?? "none"} label="Close" expiresAt={s.expiresAt} />
+          </>
+        }
+      />
     </SlideIn>
   )
 }
@@ -372,7 +357,7 @@ export default function FloatingPage() {
     <div
       ref={rootRef}
       className="inline-block select-none"
-      style={{ padding: MARGIN, paddingBottom: MARGIN + (menuOpen ? MENU_ROOM : 0) }}
+      style={{ padding: `${MARGIN.top}px ${MARGIN.side}px ${MARGIN.bottom + (menuOpen ? MENU_ROOM : 0)}px` }}
     >
       {mode === "prompt" && <Prompt s={state} onMenuOpen={setMenuOpen} />}
       {mode === "starting" && <Starting s={state} />}
