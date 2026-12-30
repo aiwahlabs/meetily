@@ -127,6 +127,15 @@ fn finalize_recording_start() {
     MIC_FALLBACK_FAILED_ATTEMPTS.store(0, Ordering::SeqCst); // fresh mic-recovery budget per session
     reset_speech_detected_flag(); // reset speech-detected emit latch for the new session
     crate::autorec::meta::mark_started(); // AIWAH: exact start for HQ
+    // AIWAH: keep the call details next to the audio, so a cut-off recording can be recovered.
+    // Both callers have stored the manager and released its lock.
+    let recording = RECORDING_MANAGER
+        .lock()
+        .ok()
+        .and_then(|m| m.as_ref().and_then(|m| Some((m.get_meeting_folder()?, m.get_meeting_name().unwrap_or_default()))));
+    if let Some((folder, title)) = recording {
+        super::recovery::begin(folder, title);
+    }
 }
 
 // Global recording manager and transcription task to keep them alive during recording
@@ -792,6 +801,9 @@ async fn stop_recording_for_session<R: Runtime>(
         }
     };
     crate::autorec::meta::mark_stopped(); // AIWAH: exact stop for HQ
+    if let Some(folder) = manager_for_cleanup.as_ref().and_then(|m| m.get_meeting_folder()) {
+        super::recovery::finish(&folder);
+    }
 
     // Emit shutdown progress to frontend
     let _ = app.emit(

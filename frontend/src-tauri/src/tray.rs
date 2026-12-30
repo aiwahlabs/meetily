@@ -49,10 +49,37 @@ fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, item_id: &str) {
             }
         }
         "check_updates" => check_updates_handler(app),
-        "quit" => app.exit(0),
+        "quit" => quit_handler(app),
         _ => {}
     }
 }
+/// Longest wait for a stop that is already running before quitting anyway.
+const QUIT_STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(360);
+
+/// AIWAH: Quit finishes a running recording first, so its audio is complete. The meeting is saved
+/// on the next start (audio::recovery), which also covers anything that could not be finished.
+fn quit_handler<R: Runtime>(app: &AppHandle<R>) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if crate::audio::recording_commands::is_recording().await {
+            log::info!("Quit: finishing the recording first");
+            set_tray_state(&app, RecordingState::Stopping);
+            let args = crate::audio::recording_commands::RecordingArgs { save_path: String::new() };
+            match crate::audio::recording_commands::stop_recording(app.clone(), args).await {
+                Ok(StopOutcome::AlreadyStopping) => {
+                    let deadline = tokio::time::Instant::now() + QUIT_STOP_WAIT;
+                    while crate::audio::recording_commands::is_recording().await && tokio::time::Instant::now() < deadline {
+                        tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => log::error!("Quit: could not finish the recording: {}", e),
+            }
+        }
+        app.exit(0);
+    });
+}
+
 fn toggle_recording_handler<R: Runtime>(app: &AppHandle<R>) {
     focus_main_window(app);
     let app_clone = app.clone();

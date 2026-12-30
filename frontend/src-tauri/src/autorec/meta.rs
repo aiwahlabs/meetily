@@ -244,6 +244,18 @@ pub fn guess_type(title: &str, attendees: &[EventAttendee], self_email: Option<&
 /// existing row (e.g. the user already moved it to another folder).
 pub async fn persist_for_meeting(pool: &SqlitePool, meeting_id: &str, self_email: Option<&str>, span: RecordingSpan) {
     let ctx = take_current().filter(|c| Utc::now().signed_duration_since(c.started_at).num_hours() < 12);
+    persist_call(pool, meeting_id, self_email, ctx, span).await;
+}
+
+/// The same for a call whose context the caller holds (a recovered recording), leaving the
+/// running recording's context alone.
+pub async fn persist_call(
+    pool: &SqlitePool,
+    meeting_id: &str,
+    self_email: Option<&str>,
+    ctx: Option<RecordingContext>,
+    span: RecordingSpan,
+) {
     let title: String = sqlx::query_as::<_, (String,)>("SELECT title FROM meetings WHERE id = ?")
         .bind(meeting_id)
         .fetch_optional(pool)

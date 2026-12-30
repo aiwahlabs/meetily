@@ -1283,6 +1283,13 @@ pub fn on_meeting_saved<R: Runtime>(app: &AppHandle<R>, meeting_id: &str) {
     });
 }
 
+/// A recording interrupted by a quit or crash is now a meeting: the same chain as after a call.
+/// Its call details are already stored, and the live recording's state is left alone.
+pub fn on_meeting_recovered<R: Runtime>(app: &AppHandle<R>, meeting_id: &str, timeline: Vec<crate::autorec::speakers::Window>) {
+    remember_timeline(meeting_id, &timeline);
+    retry_transcription(app, meeting_id);
+}
+
 /// Transcribe a meeting's saved audio again after a failure; summary and HQ sync follow.
 pub fn retry_transcription<R: Runtime>(app: &AppHandle<R>, meeting_id: &str) {
     let app = app.clone();
