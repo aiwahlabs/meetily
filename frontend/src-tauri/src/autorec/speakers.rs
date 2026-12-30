@@ -129,6 +129,11 @@ pub fn lines_active_pct(lines: &[Line], recording_secs: f64) -> Option<(f64, f64
     Some(((sum(Side::Me) / recording_secs).clamp(0.0, 1.0), (sum(Side::Them) / recording_secs).clamp(0.0, 1.0)))
 }
 
+/// Copy of the running recording's timeline (kept on disk in case the app dies).
+pub fn snapshot() -> Vec<Window> {
+    TIMELINE.lock().map(|t| t.clone()).unwrap_or_default()
+}
+
 /// Hand over the timeline of the recording that just ended.
 pub fn take() -> Vec<Window> {
     TIMELINE.lock().map(|mut t| std::mem::take(&mut *t)).unwrap_or_default()

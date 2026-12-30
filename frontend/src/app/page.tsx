@@ -18,6 +18,7 @@ import { useRecordingStop } from '@/hooks/useRecordingStop';
 import { useTranscriptRecovery } from '@/hooks/useTranscriptRecovery';
 import { TranscriptRecovery } from '@/components/TranscriptRecovery';
 import { indexedDBService } from '@/services/indexedDBService';
+import { isRecordingEntry } from '@/lib/aiwah/interruptedRecordings';
 import { toast } from 'sonner';
 import { useRouter } from 'next/navigation';
 import { IdleHome } from '@/components/aiwah/home/IdleHome'; // AIWAH
@@ -100,14 +101,20 @@ export default function Home() {
 
         // 3. Always check for recoverable meetings on startup
         // Don't skip based on sessionStorage - we need to check every time
-        await checkForRecoverableTranscripts();
+        const saved = await checkForRecoverableTranscripts();
+        if (saved.length > 0) { // AIWAH: recordings finished by Quit
+          await refetchMeetings();
+          toast.success(saved.length === 1 ? `Saved "${saved[0].title}"` : `Saved ${saved.length} recordings`, {
+            description: 'The transcript is being written.',
+          });
+        }
       } catch (error) {
         console.error('Failed to perform startup checks:', error);
       }
     };
 
     performStartupChecks();
-  }, [checkForRecoverableTranscripts, recordingState.isRecording, status]);
+  }, [checkForRecoverableTranscripts, refetchMeetings, recordingState.isRecording, status]);
 
   // Watch for recoverable meetings changes and show dialog once per session
   useEffect(() => {
@@ -128,9 +135,13 @@ export default function Home() {
 
       if (result.success) {
         toast.success('Meeting recovered successfully!', {
-          description: result.audioRecoveryStatus?.status === 'success'
-            ? 'Transcripts and audio recovered'
-            : 'Transcripts recovered (no audio available)',
+          description: isRecordingEntry(meetingId)
+            ? result.audioRecoveryStatus?.status === 'partial'
+              ? 'Part of the audio could not be read; the original files were kept.'
+              : 'The transcript is being written.'
+            : result.audioRecoveryStatus?.status === 'success'
+              ? 'Transcripts and audio recovered'
+              : 'Transcripts recovered (no audio available)',
           action: result.meetingId ? {
             label: 'View Meeting',
             onClick: () => {

@@ -980,6 +980,7 @@ pub async fn api_save_transcript<R: Runtime>(
 
 
     let pool = state.db_manager.pool();
+    let recording_folder = folder_path.clone();
 
     // Now, call the repository with the correctly typed data.
     match TranscriptsRepository::save_transcript(
@@ -995,6 +996,9 @@ pub async fn api_save_transcript<R: Runtime>(
                 "Successfully saved transcript and created meeting with id: {}",
                 meeting_id
             );
+            if let Some(folder) = &recording_folder {
+                crate::audio::recovery::mark_saved(std::path::Path::new(folder), &meeting_id);
+            }
             // AIWAH: queue the meeting for HQ Workshop sync (background, never blocks the save)
             crate::hq::on_meeting_saved(&app, &meeting_id);
             Ok(serde_json::json!({

@@ -1,14 +1,21 @@
 /**
  * useTranscriptRecovery Hook
  *
- * Orchestrates transcript recovery operations for interrupted meetings.
- * Provides functionality to detect, preview, and recover meetings from IndexedDB.
+ * Orchestrates recovery of interrupted meetings: recordings left on disk (AIWAH, the Rust side
+ * turns them into meetings) and older entries with transcripts stored in IndexedDB.
  */
 
 import { useState, useCallback } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { indexedDBService, MeetingMetadata, StoredTranscript } from '@/services/indexedDBService';
 import { storageService } from '@/services/storageService';
+import {
+  InterruptedRecording,
+  RecoveredRecording,
+  isRecordingEntry,
+  recordingFolder,
+  recoveryList,
+} from '@/lib/aiwah/interruptedRecordings';
 
 interface AudioRecoveryStatus {
   status: string; // "success" | "partial" | "failed" | "none"
@@ -22,10 +29,30 @@ export interface UseTranscriptRecoveryReturn {
   recoverableMeetings: MeetingMetadata[];
   isLoading: boolean;
   isRecovering: boolean;
-  checkForRecoverableTranscripts: () => Promise<void>;
+  /** Resolves with the recordings that were saved without asking (finished by Quit). */
+  checkForRecoverableTranscripts: () => Promise<RecoveredRecording[]>;
   recoverMeeting: (meetingId: string) => Promise<{ success: boolean; audioRecoveryStatus?: AudioRecoveryStatus | null; meetingId?: string }>;
   loadMeetingTranscripts: (meetingId: string) => Promise<StoredTranscript[]>;
   deleteRecoverableMeeting: (meetingId: string) => Promise<void>;
+}
+
+/** Folders being saved now, so two checks cannot both start on one. */
+const savingFinished = new Set<string>();
+
+async function saveFinished(onDisk: InterruptedRecording[]): Promise<RecoveredRecording[]> {
+  const saved: RecoveredRecording[] = [];
+  for (const { folderPath, finished } of onDisk) {
+    if (!finished || savingFinished.has(folderPath)) continue;
+    savingFinished.add(folderPath);
+    try {
+      saved.push(await invoke<RecoveredRecording>('recover_interrupted_recording', { folderPath }));
+    } catch (error) {
+      console.error('Failed to save a finished recording:', error);
+    } finally {
+      savingFinished.delete(folderPath);
+    }
+  }
+  return saved;
 }
 
 export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
@@ -34,29 +61,26 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
   const [isRecovering, setIsRecovering] = useState(false);
 
   /**
-   * Check for recoverable meetings in IndexedDB
+   * Check for recoverable meetings on disk and in IndexedDB
    */
   const checkForRecoverableTranscripts = useCallback(async () => {
     setIsLoading(true);
     try {
-      const meetings = await indexedDBService.getAllMeetings();
+      const [stored, onDisk] = await Promise.all([
+        indexedDBService.getAllMeetings().catch(error => {
+          console.error('Failed to read stored meetings:', error);
+          return [] as MeetingMetadata[];
+        }),
+        invoke<InterruptedRecording[]>('list_interrupted_recordings').catch(error => {
+          console.error('Failed to look for interrupted recordings:', error);
+          return [] as InterruptedRecording[];
+        }),
+      ]);
 
-      // Filter out meetings older than 7 days and newer than 15 seconds
-      // The 15 seconds threshold prevents showing meetings from the current session(jus in case)
-      // where recording just stopped but hasn't been fully saved yet
-      const cutoffTime = Date.now() - (7 * 24 * 60 * 60 * 1000);
-      const secondsAgo = Date.now() - (2 * 1000);
-
-      const recentMeetings = meetings.filter(m => {
-        const isWithinRetention = m.lastUpdated > cutoffTime; // Not older than 7 days
-        const isOldEnough = m.lastUpdated < secondsAgo; // Older than 15 seconds
-        return isWithinRetention && isOldEnough;
-      });
-
-      // Verify audio checkpoint availability for each meeting
-      const meetingsWithAudioStatus = await Promise.all(
-        recentMeetings.map(async (meeting) => {
-          if (meeting.folderPath) {
+      // Verify audio checkpoint availability for each stored meeting
+      const meetings = await Promise.all(
+        recoveryList(stored, onDisk).map(async (meeting) => {
+          if (meeting.folderPath && !meeting.recording) {
             try {
               const hasAudio = await invoke<boolean>('has_audio_checkpoints', {
                 meetingFolder: meeting.folderPath
@@ -77,11 +101,12 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
         })
       );
 
-
-      setRecoverableMeetings(meetingsWithAudioStatus);
+      setRecoverableMeetings(meetings);
+      return await saveFinished(onDisk);
     } catch (error) {
       console.error('Failed to check for recoverable transcripts:', error);
       setRecoverableMeetings([]);
+      return [];
     } finally {
       setIsLoading(false);
     }
@@ -103,11 +128,28 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
   }, []);
 
   /**
-   * Recover a meeting from IndexedDB
+   * Recover a meeting from its recording folder or from IndexedDB
    */
   const recoverMeeting = useCallback(async (meetingId: string): Promise<{ success: boolean; audioRecoveryStatus?: AudioRecoveryStatus | null; meetingId?: string }> => {
     setIsRecovering(true);
     try {
+      if (isRecordingEntry(meetingId)) {
+        const recovered = await invoke<RecoveredRecording>('recover_interrupted_recording', {
+          folderPath: recordingFolder(meetingId),
+        });
+        setRecoverableMeetings(prev => prev.filter(m => m.meetingId !== meetingId));
+        return {
+          success: true,
+          meetingId: recovered.meetingId,
+          audioRecoveryStatus: {
+            status: recovered.partial ? 'partial' : 'success',
+            chunk_count: 0,
+            estimated_duration_seconds: 0,
+            message: '',
+          },
+        };
+      }
+
       // 1. Load meeting metadata
       const metadata = await indexedDBService.getMeetingMetadata(meetingId);
       if (!metadata) {
@@ -186,8 +228,8 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
       await indexedDBService.markMeetingSaved(meetingId);
 
 
-      // 8. Clean up checkpoint files
-      if (folderPath) {
+      // 8. Clean up checkpoint files, only once their audio is safely merged
+      if (folderPath && audioRecoveryStatus?.status === 'success') {
         try {
           await invoke('cleanup_checkpoints', { meetingFolder: folderPath });
         } catch (error) {
@@ -217,7 +259,12 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
    */
   const deleteRecoverableMeeting = useCallback(async (meetingId: string): Promise<void> => {
     try {
-      await indexedDBService.deleteMeeting(meetingId);
+      if (isRecordingEntry(meetingId)) {
+        // The files stay; the recording is just not offered again.
+        await invoke('dismiss_interrupted_recording', { folderPath: recordingFolder(meetingId) });
+      } else {
+        await indexedDBService.deleteMeeting(meetingId);
+      }
       setRecoverableMeetings(prev => prev.filter(m => m.meetingId !== meetingId));
     } catch (error) {
       console.error('Failed to delete meeting:', error);

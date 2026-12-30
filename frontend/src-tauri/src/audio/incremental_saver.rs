@@ -162,9 +162,8 @@ impl IncrementalAudioSaver {
                 return Err(anyhow!("Checkpoint file missing: {}", checkpoint_path.display()));
             }
 
-            // Use absolute path for FFmpeg (required for safe mode)
-            let abs_path = checkpoint_path.canonicalize()?;
-            list_content.push_str(&format!("file '{}'\n", abs_path.display()));
+            // AIWAH: names relative to the list file; a quote in the meeting title broke full paths.
+            list_content.push_str(&format!("file 'audio_chunk_{:03}.mp4'\n", i));
         }
 
         std::fs::write(&list_file, list_content)?;
@@ -291,9 +290,8 @@ pub async fn recover_audio_from_checkpoints(
     let mut concat_content = String::new();
 
     for entry in &checkpoint_files {
-        let path = entry.path().canonicalize()
-            .map_err(|e| format!("Failed to canonicalize path: {}", e))?;
-        concat_content.push_str(&format!("file '{}'\n", path.display()));
+        // AIWAH: names relative to the list file; a quote in the meeting title broke full paths.
+        concat_content.push_str(&format!("file '{}'\n", entry.file_name().to_string_lossy()));
     }
 
     std::fs::write(&concat_file_path, concat_content)
@@ -422,7 +420,7 @@ mod tests {
     async fn test_checkpoint_creation() {
         // Create temp meeting folder
         let temp_dir = tempdir().unwrap();
-        let meeting_folder = temp_dir.path().join("Test_Meeting");
+        let meeting_folder = temp_dir.path().join("Dana's_Meeting");
         std::fs::create_dir_all(&meeting_folder).unwrap();
         std::fs::create_dir_all(meeting_folder.join(".checkpoints")).unwrap();
 
