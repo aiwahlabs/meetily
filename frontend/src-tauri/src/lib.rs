@@ -289,7 +289,7 @@ async fn start_recording<R: Runtime>(
         app.clone(),
         mic_device_name,
         system_device_name,
-        meeting_name.clone(),
+        meeting_name,
     )
     .await
     {
@@ -298,24 +298,6 @@ async fn start_recording<R: Runtime>(
             tray::update_tray_menu(&app);
 
             log_info!("Recording started successfully");
-
-            // Show recording started notification through NotificationManager
-            // This respects user's notification preferences
-            let notification_manager_state = app.state::<NotificationManagerState<R>>();
-            if let Err(e) = notifications::commands::show_recording_started_notification(
-                &app,
-                &notification_manager_state,
-                meeting_name.clone(),
-            )
-            .await
-            {
-                log_error!(
-                    "Failed to show recording started notification: {}",
-                    e
-                );
-            } else {
-                log_info!("Successfully showed recording started notification");
-            }
 
             Ok(())
         }
@@ -353,23 +335,6 @@ async fn stop_recording<R: Runtime>(app: AppHandle<R>, args: RecordingArgs) -> R
                         return Err(err_msg);
                     }
                 }
-            }
-
-            // Show recording stopped notification through NotificationManager
-            // This respects user's notification preferences
-            let notification_manager_state = app.state::<NotificationManagerState<R>>();
-            if let Err(e) = notifications::commands::show_recording_stopped_notification(
-                &app,
-                &notification_manager_state,
-            )
-            .await
-            {
-                log_error!(
-                    "Failed to show recording stopped notification: {}",
-                    e
-                );
-            } else {
-                log_info!("Successfully showed recording stopped notification");
             }
 
             Ok(audio::recording_commands::StopOutcome::Stopped)
@@ -496,7 +461,6 @@ async fn start_recording_with_devices_and_meeting<R: Runtime>(
         system_device_name.is_some(),
         meeting_name.is_some()
     );
-    let meeting_name_for_notification = meeting_name.clone();
     let recording_result = if mic_device_name.is_none() && system_device_name.is_none() {
         audio::recording_commands::start_recording_with_meeting_name(app.clone(), meeting_name)
             .await
@@ -513,22 +477,6 @@ async fn start_recording_with_devices_and_meeting<R: Runtime>(
     match recording_result {
         Ok(_) => {
             log_info!("Recording started successfully via tauri command");
-
-            // Show recording started notification through NotificationManager
-            // This respects user's notification preferences
-            let notification_manager_state = app.state::<NotificationManagerState<R>>();
-            if let Err(e) = notifications::commands::show_recording_started_notification(
-                &app,
-                &notification_manager_state,
-                meeting_name_for_notification.clone(),
-            )
-            .await
-            {
-                log_error!(
-                    "Failed to show recording started notification: {}",
-                    e
-                );
-            }
 
             Ok(())
         }

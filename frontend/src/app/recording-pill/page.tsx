@@ -6,6 +6,8 @@
 import { useEffect, useState } from "react"
 import { getCurrentWindow } from "@tauri-apps/api/window"
 import { Pause, Play, Square } from "lucide-react"
+import { POPUP_SURFACE, PopupMark } from "@/components/aiwah/PopupCard"
+import { IconButton } from "@/components/ui/button"
 import { floating, pill, type FloatingAction, type PillState } from "@/lib/aiwah/api"
 import { cn } from "@/lib/utils"
 
@@ -31,9 +33,6 @@ function elapsed(startedAt: string | null, now: number) {
   const sec = String(s % 60).padStart(2, "0")
   return h > 0 ? `${h}:${m}:${sec}` : `${m}:${sec}`
 }
-
-const BTN =
-  "flex size-8 shrink-0 items-center justify-center rounded-lg outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring"
 
 export default function RecordingPillPage() {
   const [s, setS] = useState<PillState | null>(null)
@@ -69,37 +68,39 @@ export default function RecordingPillPage() {
         role="status"
         aria-label={paused ? "Recording paused" : "Recording"}
         title={`${paused ? "Paused" : "Recording"} · ${elapsed(s.startedAt, now)} · drag to move`}
-        className="flex h-11 w-[132px] cursor-grab items-center gap-1.5 rounded-xl border border-white/10 bg-[#0e1c1a] px-1.5 shadow-float active:cursor-grabbing"
+        className={cn(POPUP_SURFACE, "flex h-11 w-[132px] cursor-grab items-center gap-1 pl-3.5 pr-1.5 shadow-md active:cursor-grabbing")}
       >
-        <span className="relative ml-0.5 size-8 shrink-0">
-          <img src="/logo-collapsed.png" alt="Aiwah Minutes" draggable={false} className="size-8 rounded-lg" />
+        <span className="relative flex shrink-0">
+          <PopupMark />
           <span
             aria-hidden
             className={cn(
-              "absolute -right-0.5 -top-0.5 size-2.5 rounded-full ring-2 ring-[#0e1c1a]",
+              "absolute -right-1 -top-1.5 size-2 rounded-full ring-2 ring-card",
               paused ? "bg-amber-400" : "bg-red-500 motion-safe:animate-pulse",
             )}
           />
         </span>
         <span className="flex-1" />
-        <button
-          type="button"
-          aria-label={paused ? "Resume recording" : "Pause recording"}
+        <IconButton
+          size="sm"
+          shape="pill"
+          label={paused ? "Resume recording" : "Pause recording"}
           title={paused ? "Resume" : "Pause"}
           onClick={() => act(paused ? "resume" : "pause")}
-          className={cn(BTN, "text-white/85 hover:bg-white/10")}
+          className="text-muted-foreground"
         >
-          {paused ? <Play className="size-4 fill-current" /> : <Pause className="size-4 fill-current" />}
-        </button>
-        <button
-          type="button"
-          aria-label="Stop recording"
+          {paused ? <Play className="fill-current" /> : <Pause className="fill-current" />}
+        </IconButton>
+        <IconButton
+          size="sm"
+          shape="pill"
+          label="Stop recording"
           title="Stop"
           onClick={() => act("stop")}
-          className={cn(BTN, "bg-red-500/15 text-red-400 hover:bg-red-500/25")}
+          className="bg-destructive/10 text-destructive hover:bg-destructive/20 [&_svg]:size-3"
         >
-          <Square className="size-3 fill-current" />
-        </button>
+          <Square className="fill-current" />
+        </IconButton>
       </div>
     </div>
   )
