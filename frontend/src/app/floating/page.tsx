@@ -2,7 +2,7 @@
 
 // AIWAH: the call pop-up window (its own frameless, always-on-top window, label "floating").
 // Content only: the Rust side shows, hides and positions the window; this page reports its
-// rendered size through floating.resize(). States: prompt | starting | recording | saved.
+// rendered size through floating.resize(). States: prompt | starting | recording | saved | update.
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { motion, useReducedMotion } from "framer-motion"
@@ -300,6 +300,27 @@ function Saved({ s }: { s: FloatingState }) {
   )
 }
 
+// ── update ─────────────────────────────────────────────────────────────────────
+
+function Update({ s }: { s: FloatingState }) {
+  return (
+    <SlideIn>
+      <PopupCard
+        title="Update available"
+        subtitle={`Version ${s.title ?? ""} is ready. It won't interrupt a recording.`}
+        actions={
+          <>
+            <Button size="sm" shape="pill" className={ACTION} onClick={() => act("update")}>
+              Update
+            </Button>
+            <Close key={s.expiresAt ?? "none"} label="Later" expiresAt={s.expiresAt} />
+          </>
+        }
+      />
+    </SlideIn>
+  )
+}
+
 // ── page ───────────────────────────────────────────────────────────────────────
 
 export default function FloatingPage() {
@@ -363,6 +384,7 @@ export default function FloatingPage() {
       {mode === "starting" && <Starting s={state} />}
       {mode === "recording" && <Recording s={state} />}
       {mode === "saved" && <Saved s={state} />}
+      {mode === "update" && <Update s={state} />}
     </div>
   )
 }

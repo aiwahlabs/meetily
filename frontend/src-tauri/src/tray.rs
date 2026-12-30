@@ -49,6 +49,7 @@ fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, item_id: &str) {
             }
         }
         "check_updates" => check_updates_handler(app),
+        "aiwah_update" => crate::autorec::update::install(app),
         "quit" => quit_handler(app),
         _ => {}
     }
@@ -350,6 +351,13 @@ fn build_menu<R: Runtime>(
     can_record: bool, // True if recording is allowed (onboarding complete OR transcription model ready)
 ) -> tauri::Result<tauri::menu::Menu<R>> {
     let mut builder = MenuBuilder::new(app);
+
+    // AIWAH: a newer version is ready.
+    if let Some(version) = crate::autorec::update::available() {
+        builder = builder
+            .item(&MenuItemBuilder::with_id("aiwah_update", format!("Update to {}", version)).build(app)?)
+            .separator();
+    }
 
     // If recording is not allowed (during onboarding, no transcription model), show disabled message
     if !can_record {

@@ -37,7 +37,10 @@ jobs:
     with:
       platform: ${{ inputs.mac-runner || 'macos-latest' }}
       target: aarch64-apple-darwin
-      build-args: "--target aarch64-apple-darwin --config src-tauri/tauri.aiwah-noupdater.conf.json"
+      # AIWAH: builds of main are published as updates once the repository variable
+      # AIWAH_UPDATES is "true" (see AIWAH.md). Only those build the updater files.
+      build-args: ${{ github.ref == 'refs/heads/main' && vars.AIWAH_UPDATES == 'true' && '--target aarch64-apple-darwin' || '--target aarch64-apple-darwin --config src-tauri/tauri.aiwah-noupdater.conf.json' }}
+      publish-update: ${{ github.ref == 'refs/heads/main' && vars.AIWAH_UPDATES == 'true' }}
       asset-prefix: "aiwah-minutes"
       upload-artifacts: true
       # AIWAH: Developer ID signing + notarisation, so Gatekeeper opens the app. Set the

@@ -1,17 +1,14 @@
 import { useEffect, useState } from 'react';
 import { updateService, UpdateInfo } from '@/services/updateService';
-import { showUpdateNotification } from '@/components/UpdateNotification';
 
 interface UseUpdateCheckOptions {
   checkOnMount?: boolean;
-  showNotification?: boolean;
   onUpdateAvailable?: (info: UpdateInfo) => void;
 }
 
 export function useUpdateCheck(options: UseUpdateCheckOptions = {}) {
   const {
     checkOnMount = true,
-    showNotification = true,
     onUpdateAvailable,
   } = options;
 
@@ -30,13 +27,7 @@ export function useUpdateCheck(options: UseUpdateCheckOptions = {}) {
       setUpdateInfo(info);
 
       if (info.available) {
-        if (onUpdateAvailable) {
-          onUpdateAvailable(info);
-        } else if (showNotification) {
-          showUpdateNotification(info, () => {
-            // This will be handled by the component that uses this hook
-          });
-        }
+        onUpdateAvailable?.(info);
       }
     } catch (error) {
       console.error('Failed to check for updates:', error);

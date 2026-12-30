@@ -10,6 +10,7 @@
 //! - `meta`: per-meeting platform folder, meeting type and calendar event.
 //! - `router`: after a meeting, transcribe it (Cohere, or Sarvam for Indian languages) and track progress.
 //! - `indic_switch`: one-time deletion of the old IndicConformer model.
+//! - `update`: in-app updates from our own server (check, pop-up, install when idle).
 //! - `speakers`: label transcript lines as this device's user or the other side of the call.
 //! - `pill`: the small recording indicator on every screen (pause / stop, draggable).
 //! - `watcher`: ties the above together, drives the floating button and auto-record.
@@ -28,6 +29,7 @@ pub mod secrets;
 pub mod settings;
 pub mod speakers;
 pub mod speech_switch;
+pub mod update;
 pub mod watcher;
 
 /// AIWAH: refuse work that must wait for the company Google sign-in (model downloads).

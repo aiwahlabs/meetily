@@ -6,14 +6,15 @@
 import React, { useEffect, useMemo } from 'react';
 import Link from 'next/link';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
-import { CalendarDays, Home, Image as ImageIcon, Mic, NotebookPen, Settings, Upload } from 'lucide-react';
+import { ArrowUpCircle, CalendarDays, Home, Image as ImageIcon, Mic, NotebookPen, Settings, Upload } from 'lucide-react';
 import { Sidebar, SidebarGroup, SidebarItem } from '@/components/ui/sidebar';
 import { Button, IconButton } from '@/components/ui/button';
 import { ProfileMenu } from '@/components/ui/profile-menu';
 import { Tooltip } from '@/components/ui/tooltip';
 import { PlatformIcon } from '@/components/aiwah/PlatformIcon';
 import { useAccountStatus } from '@/components/aiwah/useAccountStatus';
-import { account, PLATFORMS, type Platform } from '@/lib/aiwah/api';
+import { updateLabel, useAppUpdate } from '@/components/aiwah/useAppUpdate';
+import { account, appUpdate, PLATFORMS, type Platform } from '@/lib/aiwah/api';
 import { useMyAvatarSrc } from '@/lib/aiwah/avatar';
 import { useRecordingState } from '@/contexts/RecordingStateContext';
 import { useImportDialog } from '@/contexts/ImportDialogContext';
@@ -46,6 +47,7 @@ const AppSidebar: React.FC = () => {
   const { status: acct } = useAccountStatus();
   const avatarSrc = useMyAvatarSrc(acct?.signedIn ? acct : null);
   const meta = useMeetingMeta(meetings);
+  const update = useAppUpdate();
 
   // The tray's "Settings" entry calls window.openSettings().
   useEffect(() => {
@@ -97,6 +99,15 @@ const AppSidebar: React.FC = () => {
   const footer = (
     <div className="flex flex-col gap-1">
       <SidebarGroup className="mt-0">
+        {update?.version && (
+          <SidebarItem
+            icon={<ArrowUpCircle className="text-primary" />}
+            disabled={update.phase !== 'idle' && update.phase !== 'failed'}
+            onClick={() => appUpdate.install()}
+          >
+            {updateLabel(update)}
+          </SidebarItem>
+        )}
         {betaFeatures.importAndRetranscribe && (
           <SidebarItem icon={<Upload />} onClick={() => openImportDialog()}>
             Import audio

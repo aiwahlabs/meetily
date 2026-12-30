@@ -43,6 +43,11 @@ on:
         required: false
         type: boolean
         default: false
+      # AIWAH: give the build a new version and send it to our update server (macOS).
+      publish-update:
+        required: false
+        type: boolean
+        default: false
 
 jobs:
   build:
@@ -56,6 +61,22 @@ jobs:
           repository: ${{ inputs.repository }}
           ref: ${{ inputs.ref }}
           fetch-depth: 0
+
+      # AIWAH: every published build needs a higher version, or apps would not see it as new:
+      # 0.10.0 becomes 0.10.<run number> (upstream patch releases add a thousand each).
+      - name: Set the update version
+        if: inputs.publish-update
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, os
+          path = "frontend/src-tauri/tauri.conf.json"
+          conf = json.load(open(path))
+          major, minor, patch = (int(x) for x in conf["version"].split(".")[:3])
+          conf["version"] = f"{major}.{minor}.{patch * 1000 + int(os.environ['GITHUB_RUN_NUMBER'])}"
+          json.dump(conf, open(path, "w"), indent=2)
+          print("Publishing version", conf["version"])
+          PY
 
       - name: Get version from tauri.conf.json.
         id: get-version
@@ -664,6 +685,8 @@ jobs:
           AIWAH_GOOGLE_CLIENT_SECRET: ${{ secrets.AIWAH_GOOGLE_CLIENT_SECRET }}
           # AIWAH: Sarvam keys compiled into the app (frontend/src-tauri/build.rs)
           AIWAH_SARVAM_KEYS: ${{ secrets.AIWAH_SARVAM_KEYS }}
+          # AIWAH: read access to our update server, embedded at build time (autorec::update)
+          AIWAH_UPDATE_TOKEN: ${{ secrets.AIWAH_UPDATE_TOKEN }}
         with:
           projectPath: frontend
           includeUpdaterJson: ${{ inputs.release-id == '' }}
@@ -693,6 +716,8 @@ jobs:
           AIWAH_GOOGLE_CLIENT_SECRET: ${{ secrets.AIWAH_GOOGLE_CLIENT_SECRET }}
           # AIWAH: Sarvam keys compiled into the app (frontend/src-tauri/build.rs)
           AIWAH_SARVAM_KEYS: ${{ secrets.AIWAH_SARVAM_KEYS }}
+          # AIWAH: read access to our update server, embedded at build time (autorec::update)
+          AIWAH_UPDATE_TOKEN: ${{ secrets.AIWAH_UPDATE_TOKEN }}
         with:
           projectPath: frontend
           includeUpdaterJson: ${{ inputs.release-id == '' }}
@@ -721,6 +746,16 @@ jobs:
           xcrun stapler staple "$DMG"
           xcrun stapler validate "$DMG"
           spctl --assess --type open --context context:primary-signature -vv "$DMG"
+
+      - name: Publish the update (AIWAH)
+        if: inputs.publish-update && runner.os == 'macOS'
+        shell: bash
+        env:
+          BUNDLE: target/${{ inputs.target }}/${{ steps.build-profile.outputs.profile }}/bundle
+          UPDATE_SSH_KEY: ${{ secrets.AIWAH_UPDATE_SSH_KEY }}
+          UPDATE_KNOWN_HOSTS: ${{ secrets.AIWAH_UPDATE_KNOWN_HOSTS }}
+          UPDATE_SSH_DEST: ${{ secrets.AIWAH_UPDATE_SSH_DEST }}
+        run: .github/scripts/aiwah-publish-update.sh
 
       # AIWAH: the app carries the Sarvam keys and anyone signed in to GitHub can download this public
       # repository's artifacts, so with AIWAH_ARTIFACT_KEY set only gpg-encrypted (AES256) installers

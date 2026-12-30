@@ -40,9 +40,24 @@ Rules that keep merges cheap:
 Run **Actions → "Aiwah Minutes - Build (Windows + Apple Silicon)" → Run workflow**.
 The run uploads the installers as workflow artifacts.
 
-The build passes `src-tauri/tauri.aiwah-noupdater.conf.json` to turn off updater
-artifacts until the fork has its own updater signing key (the
-`TAURI_SIGNING_PRIVATE_KEY` secret).
+Unless a build is being published as an update (below), it passes
+`src-tauri/tauri.aiwah-noupdater.conf.json` to turn off updater artifacts.
+
+### Updates
+
+A macOS build of `main` is published to `https://minutes-updates.aiwahconnect.com` (Windows apps do
+not update themselves yet), and installed Mac apps
+show it in the sidebar, the tray menu and one pop-up. The app restarts into it only when nothing
+is being recorded or transcribed. The server needs the token compiled into the app, because the
+build carries API keys. Never publish updates as GitHub releases.
+
+Publishing is on when the repository variable `AIWAH_UPDATES` is `true`. It needs:
+
+| Secret | Value |
+| --- | --- |
+| `TAURI_SIGNING_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | Signs updates. Its public key is `plugins.updater.pubkey` in `tauri.conf.json`. Losing it means every machine reinstalls by hand. |
+| `AIWAH_UPDATE_TOKEN` | Read access to the server, compiled into the app |
+| `AIWAH_UPDATE_SSH_KEY`, `AIWAH_UPDATE_KNOWN_HOSTS`, `AIWAH_UPDATE_SSH_DEST` | Upload access, limited on the server to the updates folder |
 
 ### Sarvam keys
 

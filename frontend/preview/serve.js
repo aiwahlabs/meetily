@@ -2,7 +2,7 @@
 // data, so UI changes can be reviewed before building an installer.
 //   pnpm preview            -> builds the UI, then serves http://127.0.0.1:4310
 //   pnpm preview:serve      -> serves the last build without rebuilding
-// States: /?mock=signedout  /?mock=onboarding  /floating?mock=pop-adhoc|pop-calendar|pop-recording|pop-saved
+// States: /?mock=signedout  /?mock=onboarding  /floating?mock=pop-adhoc|pop-calendar|pop-recording|pop-saved|pop-update  /?mock=update
 const http = require("http");
 const fs = require("fs");
 const path = require("path");

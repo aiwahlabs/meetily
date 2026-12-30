@@ -595,6 +595,8 @@ pub fn run() {
                 }
             }
             autorec::watcher::start(_app.handle());
+            // AIWAH: look for a newer build on our update server
+            autorec::update::start(_app.handle());
 
             // Initialize system tray
             if let Err(e) = tray::create_tray(_app.handle()) {
@@ -843,6 +845,9 @@ pub fn run() {
             autorec::commands::autorec_detect_now,
             autorec::commands::autorec_refresh_calendar,
             autorec::commands::aiwah_open_url,
+            autorec::commands::aiwah_update_state,
+            autorec::commands::aiwah_update_check,
+            autorec::commands::aiwah_update_install,
             autorec::commands::aiwah_transcript_speakers,
             autorec::commands::autorec_record_event,
             autorec::commands::aiwah_routing_state,

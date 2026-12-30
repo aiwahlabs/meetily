@@ -314,3 +314,18 @@ pub async fn indic_pack_delete<R: Runtime>(app: AppHandle<R>) -> Result<IndicPac
     super::router::delete_lid_model(&app);
     Ok(indic_status(&app))
 }
+
+#[tauri::command]
+pub fn aiwah_update_state() -> super::update::UpdateState {
+    super::update::state()
+}
+
+#[tauri::command]
+pub async fn aiwah_update_check<R: Runtime>(app: AppHandle<R>) -> Result<super::update::UpdateState, String> {
+    super::update::check(&app).await
+}
+
+#[tauri::command]
+pub fn aiwah_update_install<R: Runtime>(app: AppHandle<R>) {
+    super::update::install(&app)
+}

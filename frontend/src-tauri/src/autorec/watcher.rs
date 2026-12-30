@@ -58,6 +58,8 @@ const START_TIMEOUT: Duration = Duration::from_secs(30);
 const PROMPT_TTL_SECS: i64 = 180;
 /// How long the "Saved" card stays up.
 const SAVED_TTL_SECS: i64 = 10;
+/// The "new version" pop-up.
+const UPDATE_TTL_SECS: i64 = 30;
 /// Calendar prompt: from this long before the start…
 const CAL_LEAD_SECS: i64 = 75;
 /// …until this long after it.
@@ -70,7 +72,7 @@ const EVENT_MATCH_MIN: i64 = 15;
 #[derive(Debug, Clone, Serialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct FloatingState {
-    /// "hidden" | "prompt" | "starting" | "recording" | "saved"
+    /// "hidden" | "prompt" | "starting" | "recording" | "saved" | "update"
     pub mode: String,
     /// prompt only: "calendar" | "adhoc"
     pub kind: Option<String>,
@@ -243,7 +245,7 @@ fn set_state<R: Runtime>(app: &AppHandle<R>, state: FloatingState) {
 
 fn apply_visibility<R: Runtime>(app: &AppHandle<R>, state: &FloatingState) {
     let want = match state.mode.as_str() {
-        "prompt" => true,
+        "prompt" | "update" => true,
         "starting" => SHOW_PILL.load(Ordering::SeqCst) && !main_window_focused(app),
         // While recording, the per-screen indicators (`pill`) are shown instead.
         "saved" => !main_window_focused(app),
@@ -606,6 +608,11 @@ pub async fn floating_action<R: Runtime>(app: &AppHandle<R>, action: &str) -> Re
             pill::sync(app, st);
             Ok(())
         }
+        "update" => {
+            set_state(app, FloatingState::hidden());
+            super::update::install(app);
+            Ok(())
+        }
         "open" => {
             crate::tray::focus_main_window(app);
             Ok(())
@@ -640,6 +647,24 @@ pub fn on_meeting_saved<R: Runtime>(app: &AppHandle<R>, meeting_id: &str, title:
             ..Default::default()
         },
     );
+}
+
+/// Tell the user a new version is ready. Never covers a question, a receipt or a recording.
+pub fn show_update<R: Runtime>(app: &AppHandle<R>, version: &str) -> bool {
+    let starting = STARTING_SINCE.lock().ok().and_then(|g| *g).is_some();
+    if starting || floating_state().mode != "hidden" {
+        return false;
+    }
+    set_state(
+        app,
+        FloatingState {
+            mode: "update".into(),
+            title: Some(version.to_string()),
+            expires_at: Some(Utc::now() + chrono::Duration::seconds(UPDATE_TTL_SECS)),
+            ..Default::default()
+        },
+    );
+    true
 }
 
 // ── Watcher loop ──────────────────────────────────────────────────────────────
@@ -1042,7 +1067,7 @@ async fn tick<R: Runtime>(app: &AppHandle<R>, pool: &SqlitePool, w: &mut Watch) 
     }
 
     // Receipts and prompts hide themselves.
-    if (current.mode == "saved" || current.mode == "prompt") && expired(&current, now) {
+    if matches!(current.mode.as_str(), "saved" | "prompt" | "update") && expired(&current, now) {
         if current.mode == "prompt" {
             if let Some(p) = take_prompt() {
                 if let Some(call) = p.call {
@@ -1175,7 +1200,7 @@ async fn tick<R: Runtime>(app: &AppHandle<R>, pool: &SqlitePool, w: &mut Watch) 
         }
     }
 
-    if current.mode != "prompt" && current.mode != "hidden" {
+    if !matches!(current.mode.as_str(), "prompt" | "hidden" | "update") {
         set_state(app, FloatingState::hidden());
     } else {
         apply_visibility(app, &current);

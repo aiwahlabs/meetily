@@ -295,7 +295,7 @@ export const meetings = {
 
 // ── The call pop-up / recording pill window (label "floating") ─────────────────
 
-export type FloatingMode = "hidden" | "prompt" | "starting" | "recording" | "saved"
+export type FloatingMode = "hidden" | "prompt" | "starting" | "recording" | "saved" | "update"
 
 export interface FloatingState {
   mode: FloatingMode
@@ -335,6 +335,7 @@ export type FloatingAction =
   | "resume" // resume a paused recording
   | "open" // bring the main window to front
   | "open_meeting" // saved: open the saved meeting in the main window
+  | "update" // update: download the new version and restart when idle
 
 export const floating = {
   state: () => invoke<FloatingState>("autorec_get_floating_state"),
@@ -343,6 +344,24 @@ export const floating = {
   resize: (width: number, height: number) => invoke<void>("autorec_floating_resize", { width, height }),
   onState: (cb: (s: FloatingState) => void): Promise<UnlistenFn> =>
     listen<FloatingState>("aiwah-floating-state", (e) => cb(e.payload)),
+}
+
+// ── In-app updates (src-tauri/src/autorec/update.rs) ───────────────────────────
+
+export interface AppUpdateState {
+  /** The newer version on our update server, or null. */
+  version: string | null
+  phase: "idle" | "downloading" | "waiting" | "installing" | "failed"
+  /** False for builds without an update server (local builds). */
+  enabled: boolean
+}
+
+export const appUpdate = {
+  state: () => invoke<AppUpdateState>("aiwah_update_state"),
+  check: () => invoke<AppUpdateState>("aiwah_update_check"),
+  install: () => invoke<void>("aiwah_update_install"),
+  onState: (cb: (s: AppUpdateState) => void): Promise<UnlistenFn> =>
+    listen<AppUpdateState>("aiwah-update", (e) => cb(e.payload)),
 }
 
 /** The small recording indicator shown on every screen while recording. */

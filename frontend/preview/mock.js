@@ -55,6 +55,8 @@
     "pop-adhoc": { window: "floating", floating: { ...popBase, mode: "prompt", kind: "adhoc", headline: "Huddle detected", platform: "slack", platformLabel: "Slack", appName: "Slack", expiresAt: iso2(1) } },
     "pop-calendar": { window: "floating", floating: { ...popBase, mode: "prompt", kind: "calendar", headline: "Meeting starts in 1 min", platform: "google_meet", platformLabel: "Google Meet", title: "Discovery call — Kerala City Hall", startsAt: iso2(1), expiresAt: iso2(3), meetingUrl: "https://meet.google.com/abc", attendeeCount: 4 } },
     "pop-recording": { window: "floating", floating: { ...popBase, mode: "recording", platform: "google_meet", platformLabel: "Google Meet", appName: "Chrome", title: "Discovery call — Kerala City Hall", startedAt: iso2(-0.4), source: "calendar" } },
+    "pop-update": { window: "floating", floating: { ...popBase, mode: "update", title: "0.10.42", expiresAt: iso2(0.5) } },
+    "update": { appUpdate: { version: "0.10.42", phase: "idle", enabled: true } },
     "pop-saved": { window: "floating", floating: { ...popBase, mode: "saved", title: "Discovery call — Kerala City Hall", expiresAt: iso2(0.2), consentReminder: false, meetingId: "m-1" } },
   };
   PRESETS["routing"] = { routing: { meetingId: "m-1", state: "transcribing", language: "ml", engine: "sarvam", message: "Transcribing Malayalam to English…", progress: 40 }, noTranscripts: true, noSummary: true };
@@ -105,6 +107,8 @@
       { label: "Key 1 · …a91f", monthMinutes: 240, totalMinutes: 702, requests: 1688, status: "ok", lastUsed: iso(-90), monthCostInr: 117.6, totalCostInr: 343.98 },
       { label: "Key 2 · …04bc", monthMinutes: 72, totalMinutes: 144, requests: 346, status: "rate_limited", lastUsed: iso(-300), monthCostInr: 35.28, totalCostInr: 70.56 },
       { label: "Key 3 · …7d22", monthMinutes: 0, totalMinutes: 0, requests: 0, status: null, lastUsed: null, monthCostInr: 0, totalCostInr: 0 } ] }),
+    aiwah_update_state: () => state.appUpdate ?? { version: null, phase: "idle", enabled: true },
+    aiwah_update_check: () => state.appUpdate ?? { version: null, phase: "idle", enabled: true },
     autorec_get_floating_state: () => state.floating ?? { mode: "idle" },
     autorec_get_prompt_state: () => state.prompt ?? null,
     hq_get_settings: () => ({ baseUrl: "https://hq-api.aiwahconnect.com", hasApiKey: true, apiKeyHint: "xchg_…9f2a", autoSync: true, defaultProjectId: null, userEmail: "darani@aiwahlabs.com", userName: "Darani" }),

@@ -65,6 +65,11 @@ fn is_active(state: &str) -> bool {
     matches!(state, "pending" | "detecting" | "transcribing")
 }
 
+/// True while any call is waiting for or going through after-call transcription.
+pub fn busy() -> bool {
+    STATES.lock().ok().and_then(|g| g.as_ref().map(|m| m.values().any(|s| is_active(&s.state)))).unwrap_or(false)
+}
+
 /// Called synchronously when a meeting is saved (or retried), before any async work, so the
 /// meeting page already sees `pending` when it asks.
 pub fn begin<R: Runtime>(app: &AppHandle<R>, meeting_id: &str) {
