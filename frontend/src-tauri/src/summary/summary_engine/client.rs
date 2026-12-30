@@ -137,6 +137,19 @@ pub async fn generate_with_builtin(
     user_prompt: &str,
     cancellation_token: Option<&CancellationToken>,
 ) -> Result<String> {
+    generate_with_builtin_opts(app_data_dir, model_name, system_prompt, user_prompt, cancellation_token, false).await
+}
+
+/// AIWAH: `greedy` uses temperature 0 and no repetition penalties (translation: the summary
+/// preset's sampling and presence penalty lowered translation scores by 3-5 chrF++ in tests).
+pub async fn generate_with_builtin_opts(
+    app_data_dir: &PathBuf,
+    model_name: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    cancellation_token: Option<&CancellationToken>,
+    greedy: bool,
+) -> Result<String> {
     // Check cancellation at start
     if let Some(token) = cancellation_token {
         if token.is_cancelled() {
@@ -179,7 +192,11 @@ pub async fn generate_with_builtin(
     }
 
     // Prepare generation request with model-specific sampling parameters
-    let sampling = model_def.sampling.sanitize_for_llama_helper();
+    let sampling = if greedy {
+        models::SamplingParams::greedy(model_def.sampling.stop_tokens.clone())
+    } else {
+        model_def.sampling.sanitize_for_llama_helper()
+    };
     let request = Request::Generate {
         prompt: formatted_prompt,
         max_tokens: Some(models::DEFAULT_MAX_TOKENS),

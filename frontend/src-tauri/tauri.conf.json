@@ -1,8 +1,8 @@
 {
     "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
-    "productName": "meetily",
-    "version": "0.5.0",
-    "identifier": "com.meetily.ai",
+    "productName": "Aiwah Minutes",
+    "version": "0.10.0",
+    "identifier": "com.aiwahlabs.minutes",
     "build": {
         "frontendDist": "../out",
         "devUrl": "http://localhost:3118",
@@ -12,14 +12,15 @@
     "app": {
         "windows": [
             {
-                "title": "meetily",
+                "title": "Aiwah Minutes",
                 "width": 1100,
                 "height": 700,
                 "preventOverflow": true,
                 "resizable": true,
                 "fullscreen": false,
                 "theme": "Light",
-                "decorations": true
+                "decorations": true,
+                "visible": false
             }
         ],
         "macOSPrivateApi": true,
@@ -41,7 +42,9 @@
                     "identifier": "main",
                     "description": "Main window capability with file system and media access",
                     "windows": [
-                        "main"
+                        "main",
+                        "floating",
+                        "recpill-*"
                     ],
                     "permissions": [
                         "fs:default",
@@ -73,7 +76,8 @@
                                     "path": "$APPDATA/*"
                                 }
                             ]
-                        }
+                        },
+                        "core:window:allow-start-dragging"
                     ]
                 }
             ]
@@ -81,15 +85,12 @@
     },
     "bundle": {
         "active": true,
-        "shortDescription": "Privacy-first AI meeting note taker",
-        "longDescription": "Meetily Community Edition is a free, open-source AI meeting assistant. Record meetings, transcribe audio locally and create AI summaries using local models or a provider you choose. Your recordings and transcripts stay on your device.",
+        "shortDescription": "Aiwah Minutes: meeting recorder that syncs to HQ Workshop",
+        "longDescription": "Aiwah Minutes records meetings (microphone and system audio), transcribes them locally with Whisper or Parakeet, or with Sarvam via Aiwah HQ for Indic languages, and syncs every meeting to HQ Workshop. Based on Meetily Community Edition (MIT).",
         "category": "Productivity",
-        "publisher": "Meetily",
-        "homepage": "https://meetily.ai",
+        "publisher": "Aiwah Labs",
+        "homepage": "https://github.com/aiwahlabs/meetily",
         "targets": [
-            "deb",
-            "appimage",
-            "msi",
             "nsis",
             "app",
             "dmg"
@@ -114,7 +115,11 @@
         ],
         "linux": {
             "deb": {
-                "depends": ["libvulkan1", "libpulse0", "libasound2"]
+                "depends": [
+                    "libvulkan1",
+                    "libpulse0",
+                    "libasound2"
+                ]
             }
         },
         "macOS": {
@@ -128,9 +133,9 @@
     },
     "plugins": {
         "updater": {
-            "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEVDQTYzMUQ3ODc5N0M4MkEKUldRcXlKZUgxekdtN09DRkVWSHNpZlJseEVOUmpNd1dDSTNaLzZ3MXJGTnY3WW1pdnlOYjBpbkIK",
+            "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDlERTY1RTE5MUUwMTJEMUMKUldRY0xRRWVHVjdtblpaOVo0N0k1QTdvb3lVTVdvWXU2Q29rMW5SSzFrYURwcGRoRHg5WU9HTysK",
             "endpoints": [
-                "https://github.com/Zackriya-Solutions/meeting-minutes/releases/latest/download/latest.json"
+                "https://minutes-updates.aiwahconnect.com/latest.json"
             ]
         }
     }

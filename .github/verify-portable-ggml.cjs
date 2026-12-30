@@ -36,6 +36,15 @@ try {
         throw new Error(`Host-specific compiler flag in ${cache}: ${line}`);
       }
     }
+    // MSVC: Release flags must optimise (cmake-rs drops /O2 otherwise).
+    if (/^CMAKE_LINKER:[^=]*=.*link[.]exe\s*$/im.test(contents)) {
+      for (const lang of ['C', 'CXX']) {
+        const m = contents.match(new RegExp(`^CMAKE_${lang}_FLAGS_RELEASE:[^=]*=(.*)$`, 'm'));
+        if (!m || !/(?:^|\s)[-/]O[12x](?=$|\s)/.test(m[1])) {
+          throw new Error(`CMAKE_${lang}_FLAGS_RELEASE has no optimisation in ${cache}`);
+        }
+      }
+    }
     for (const flag of ['GGML_NATIVE', 'GGML_AVX512', 'GGML_AVX512_VBMI', 'GGML_AVX512_VNNI', 'GGML_AVX512_BF16']) {
       if (!new RegExp(`^${flag}:BOOL=OFF\\r?$`, 'm').test(contents)) {
         throw new Error(`${flag} must be explicitly OFF in ${cache}`);

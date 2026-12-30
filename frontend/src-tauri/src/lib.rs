@@ -49,8 +49,12 @@ pub mod onboarding;
 pub mod openai;
 pub mod anthropic;
 pub mod groq;
+pub mod hq; // AIWAH: HQ Workshop sync
+pub mod autorec; // AIWAH: call detection, calendar, auto-record
 pub mod openrouter;
 pub mod parakeet_engine;
+pub mod indic_engine;
+pub mod speech_models;
 pub mod state;
 pub mod summary;
 pub mod tray;
@@ -285,7 +289,7 @@ async fn start_recording<R: Runtime>(
         app.clone(),
         mic_device_name,
         system_device_name,
-        meeting_name.clone(),
+        meeting_name,
     )
     .await
     {
@@ -294,24 +298,6 @@ async fn start_recording<R: Runtime>(
             tray::update_tray_menu(&app);
 
             log_info!("Recording started successfully");
-
-            // Show recording started notification through NotificationManager
-            // This respects user's notification preferences
-            let notification_manager_state = app.state::<NotificationManagerState<R>>();
-            if let Err(e) = notifications::commands::show_recording_started_notification(
-                &app,
-                &notification_manager_state,
-                meeting_name.clone(),
-            )
-            .await
-            {
-                log_error!(
-                    "Failed to show recording started notification: {}",
-                    e
-                );
-            } else {
-                log_info!("Successfully showed recording started notification");
-            }
 
             Ok(())
         }
@@ -349,23 +335,6 @@ async fn stop_recording<R: Runtime>(app: AppHandle<R>, args: RecordingArgs) -> R
                         return Err(err_msg);
                     }
                 }
-            }
-
-            // Show recording stopped notification through NotificationManager
-            // This respects user's notification preferences
-            let notification_manager_state = app.state::<NotificationManagerState<R>>();
-            if let Err(e) = notifications::commands::show_recording_stopped_notification(
-                &app,
-                &notification_manager_state,
-            )
-            .await
-            {
-                log_error!(
-                    "Failed to show recording stopped notification: {}",
-                    e
-                );
-            } else {
-                log_info!("Successfully showed recording stopped notification");
             }
 
             Ok(audio::recording_commands::StopOutcome::Stopped)
@@ -492,7 +461,6 @@ async fn start_recording_with_devices_and_meeting<R: Runtime>(
         system_device_name.is_some(),
         meeting_name.is_some()
     );
-    let meeting_name_for_notification = meeting_name.clone();
     let recording_result = if mic_device_name.is_none() && system_device_name.is_none() {
         audio::recording_commands::start_recording_with_meeting_name(app.clone(), meeting_name)
             .await
@@ -509,22 +477,6 @@ async fn start_recording_with_devices_and_meeting<R: Runtime>(
     match recording_result {
         Ok(_) => {
             log_info!("Recording started successfully via tauri command");
-
-            // Show recording started notification through NotificationManager
-            // This respects user's notification preferences
-            let notification_manager_state = app.state::<NotificationManagerState<R>>();
-            if let Err(e) = notifications::commands::show_recording_started_notification(
-                &app,
-                &notification_manager_state,
-                meeting_name_for_notification.clone(),
-            )
-            .await
-            {
-                log_error!(
-                    "Failed to show recording started notification: {}",
-                    e
-                );
-            }
 
             Ok(())
         }
@@ -573,6 +525,11 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
+        // AIWAH: opt-in "start at login" (Settings → Auto-record); starts hidden in the tray.
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            Some(vec!["--minimized"]),
+        ))
         .manage(whisper_engine::parallel_commands::ParallelProcessorState::new())
         .manage(Arc::new(RwLock::new(
             None::<notifications::manager::NotificationManager<tauri::Wry>>,
@@ -625,6 +582,21 @@ pub fn run() {
                 )),
             };
             log::info!("Application setup complete");
+
+            // AIWAH: retry loop that pushes queued meetings to HQ Workshop
+            hq::start_background_sync(_app.handle());
+
+            // AIWAH: floating record button + call/calendar watcher (auto-record)
+            autorec::watcher::create_floating_window(_app.handle());
+            // AIWAH: the main window starts hidden (tauri.conf.json) so a login start stays in the tray.
+            if !std::env::args().any(|a| a == "--minimized") {
+                if let Some(w) = _app.get_webview_window("main") {
+                    let _ = w.show();
+                }
+            }
+            autorec::watcher::start(_app.handle());
+            // AIWAH: look for a newer build on our update server
+            autorec::update::start(_app.handle());
 
             // Initialize system tray
             if let Err(e) = tray::create_tray(_app.handle()) {
@@ -819,10 +791,14 @@ pub fn run() {
             audio::recording_commands::get_recording_meeting_name,
             // Playback device detection (Bluetooth warning)
             audio::recording_commands::get_active_audio_output,
+            audio::recording_commands::get_recording_devices,
             // Audio recovery commands (for transcript recovery feature)
             audio::incremental_saver::recover_audio_from_checkpoints,
             audio::incremental_saver::cleanup_checkpoints,
             audio::incremental_saver::has_audio_checkpoints,
+            audio::recovery::list_interrupted_recordings,
+            audio::recovery::recover_interrupted_recording,
+            audio::recovery::dismiss_interrupted_recording,
             console_utils::show_console,
             console_utils::hide_console,
             console_utils::toggle_console,
@@ -852,6 +828,60 @@ pub fn run() {
             api::api_get_meeting_transcripts,
             api::api_save_meeting_title,
             api::api_save_transcript,
+            // AIWAH: HQ Workshop sync
+            hq::commands::hq_get_settings,
+            hq::commands::hq_save_settings,
+            hq::commands::hq_test_connection,
+            hq::commands::hq_list_targets,
+            autorec::commands::autorec_get_floating_state,
+            autorec::commands::autorec_floating_action,
+            autorec::commands::autorec_pill_state,
+            autorec::commands::autorec_floating_resize,
+            autorec::commands::autorec_get_settings,
+            autorec::commands::autorec_save_settings,
+            autorec::commands::autorec_list_meeting_meta,
+            autorec::commands::autorec_update_meeting_meta,
+            autorec::commands::autorec_meeting_types,
+            autorec::commands::autorec_detect_now,
+            autorec::commands::autorec_refresh_calendar,
+            autorec::commands::aiwah_open_url,
+            autorec::commands::aiwah_update_state,
+            autorec::commands::aiwah_update_check,
+            autorec::commands::aiwah_update_install,
+            autorec::commands::aiwah_transcript_speakers,
+            autorec::commands::autorec_record_event,
+            autorec::commands::aiwah_routing_state,
+            autorec::commands::aiwah_meeting_language,
+            autorec::commands::aiwah_retry_transcription,
+            autorec::commands::aiwah_set_auto_summary,
+            autorec::commands::aiwah_sarvam_usage,
+            autorec::commands::indic_pack_status,
+            speech_models::commands::cohere_init,
+            speech_models::commands::cohere_has_available_models,
+            speech_models::commands::cohere_get_available_models,
+            speech_models::commands::cohere_download_model,
+            speech_models::commands::cohere_cancel_download,
+            autorec::commands::indic_pack_download,
+            autorec::commands::indic_pack_cancel,
+            autorec::commands::indic_pack_delete,
+            autorec::calendar::commands::account_status,
+            autorec::calendar::commands::account_sign_in,
+            autorec::calendar::commands::account_sign_out,
+            autorec::calendar::commands::calendar_get_status,
+            autorec::calendar::commands::calendar_save_client,
+            autorec::calendar::commands::calendar_connect,
+            autorec::calendar::commands::calendar_disconnect,
+            autorec::calendar::commands::calendar_list_events,
+            autorec::calendar::commands::calendar_list_range,
+            hq::commands::hq_get_sync_status,
+            hq::overview::aiwah_meeting_timings,
+            hq::overview::hq_meeting_links,
+            hq::commands::hq_get_combine_recordings,
+            hq::commands::hq_set_combine_recordings,
+            hq::commands::hq_set_meeting_private,
+            hq::commands::hq_get_call_state,
+            hq::commands::hq_sync_meeting,
+            hq::commands::hq_sync_pending,
             api::open_meeting_folder,
             api::test_backend_connection,
             api::debug_backend_connection,
@@ -864,11 +894,6 @@ pub fn run() {
             summary::commands::api_process_transcript,
             summary::commands::api_get_summary,
             summary::commands::api_save_meeting_summary,
-            summary::commands::api_get_meeting_summary_language,
-            summary::commands::api_save_meeting_summary_language,
-            summary::commands::api_get_meeting_detected_summary_language,
-            summary::commands::api_save_meeting_detected_summary_language,
-            summary::commands::api_detect_transcript_summary_language,
             summary::commands::api_cancel_summary,
             // Template commands
             summary::template_commands::api_list_templates,

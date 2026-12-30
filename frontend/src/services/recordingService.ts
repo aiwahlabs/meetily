@@ -7,6 +7,7 @@
 
 import { invoke } from '@tauri-apps/api/core';
 import { listen, UnlistenFn } from '@tauri-apps/api/event';
+import type { DevicesInUse } from '@/lib/audioDevices';
 
 export type StopOutcome = 'stopped' | 'already_stopping' | 'not_active';
 
@@ -225,8 +226,22 @@ export class RecordingService {
    * @param callback - Function to call when the mic swap fails
    * @returns Promise that resolves to unlisten function
    */
-  async onMicSwapFailed(callback: (payload: { error: string; device_name: string; device_label?: string }) => void): Promise<UnlistenFn> {
-    return listen<{ error: string; device_name: string; device_label?: string }>('mic-swap-failed', (event) => {
+  async onMicSwapFailed(callback: (payload: { error: string; device_name: string; device_label?: string; role?: 'microphone' | 'system' }) => void): Promise<UnlistenFn> {
+    return listen<{ error: string; device_name: string; device_label?: string; role?: 'microphone' | 'system' }>('mic-swap-failed', (event) => {
+      callback(event.payload);
+    });
+  }
+
+  /** AIWAH: system audio moved to another output (headphones plugged in/out). */
+  async onSystemDeviceSwitched(callback: (payload: { device_name: string; device_label?: string }) => void): Promise<UnlistenFn> {
+    return listen<{ device_name: string; device_label?: string }>('system-device-switched', (event) => {
+      callback(event.payload);
+    });
+  }
+
+  /** AIWAH: the devices in use changed (also fires when a recording starts). */
+  async onRecordingDevicesChanged(callback: (payload: DevicesInUse) => void): Promise<UnlistenFn> {
+    return listen<DevicesInUse>('recording-devices-changed', (event) => {
       callback(event.payload);
     });
   }

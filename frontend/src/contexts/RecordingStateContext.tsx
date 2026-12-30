@@ -278,6 +278,7 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
     let unlistenFailed: (() => void) | undefined;
     let unlistenMicUnavailable: (() => void) | undefined;
     let unlistenExhausted: (() => void) | undefined;
+    let unlistenSystemSwitched: (() => void) | undefined;
 
     const setup = async () => {
       try {
@@ -295,7 +296,14 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
         if (cancelled) { fnSwitched(); return; }
         unlistenSwitched = fnSwitched;
 
-        const fnFailed = await recordingService.onMicSwapFailed(async ({ error, device_name, device_label }) => {
+        const fnSystemSwitched = await recordingService.onSystemDeviceSwitched(async ({ device_name, device_label }) => {
+          const label = device_label || await resolveDeviceLabel(device_name);
+          toast.info(`System audio switched to ${label}.`, { duration: 6000 });
+        });
+        if (cancelled) { fnSystemSwitched(); return; }
+        unlistenSystemSwitched = fnSystemSwitched;
+
+        const fnFailed = await recordingService.onMicSwapFailed(async ({ error, device_name, device_label, role }) => {
           console.error('[RecordingStateContext] mic-swap-failed →', device_name, error);
           const label = device_label || await resolveDeviceLabel(device_name);
           // Only alarm the user if recording is still active. A Stop clicked
@@ -303,7 +311,9 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
           // available" — expected, not an error worth a toast.
           if (isRecordingRef.current) {
             toast.error(
-              `Microphone fallback failed for ${label}: ${error}`,
+              role === 'system'
+                ? `Could not switch system audio to ${label}: ${error}`
+                : `Microphone fallback failed for ${label}: ${error}`,
               { duration: 8000 }
             );
           }
@@ -350,6 +360,7 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
       unlistenFailed?.();
       unlistenMicUnavailable?.();
       unlistenExhausted?.();
+      unlistenSystemSwitched?.();
     };
   }, []);
 

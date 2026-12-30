@@ -659,8 +659,8 @@ pub async fn api_get_transcript_config<R: Runtime>(
         Ok(None) => {
             log_info!("No transcript config found, returning default.");
             Ok(Some(TranscriptConfig {
-                provider: "parakeet".to_string(),
-                model: crate::config::DEFAULT_PARAKEET_MODEL.to_string(),
+                provider: crate::config::DEFAULT_TRANSCRIPT_PROVIDER.to_string(),
+                model: crate::config::DEFAULT_TRANSCRIPT_MODEL.to_string(),
                 api_key: None,
             }))
         }
@@ -954,7 +954,7 @@ pub async fn api_save_meeting_title<R: Runtime>(
 
 #[tauri::command]
 pub async fn api_save_transcript<R: Runtime>(
-    _app: AppHandle<R>,
+    app: AppHandle<R>,
     state: tauri::State<'_, AppState>,
     meeting_title: String,
     transcripts: Vec<serde_json::Value>,
@@ -980,6 +980,7 @@ pub async fn api_save_transcript<R: Runtime>(
 
 
     let pool = state.db_manager.pool();
+    let recording_folder = folder_path.clone();
 
     // Now, call the repository with the correctly typed data.
     match TranscriptsRepository::save_transcript(
@@ -995,6 +996,11 @@ pub async fn api_save_transcript<R: Runtime>(
                 "Successfully saved transcript and created meeting with id: {}",
                 meeting_id
             );
+            if let Some(folder) = &recording_folder {
+                crate::audio::recovery::mark_saved(std::path::Path::new(folder), &meeting_id);
+            }
+            // AIWAH: queue the meeting for HQ Workshop sync (background, never blocks the save)
+            crate::hq::on_meeting_saved(&app, &meeting_id);
             Ok(serde_json::json!({
                 "status": "success",
                 "message": "Transcript saved successfully",

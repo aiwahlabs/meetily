@@ -2,9 +2,10 @@
 
 import { Transcript, TranscriptSegmentData } from '@/types';
 import { TranscriptView } from '@/components/TranscriptView';
-import { VirtualizedTranscriptView } from '@/components/VirtualizedTranscriptView';
+import { VirtualizedTranscriptView, type SegmentSpeaker } from '@/components/VirtualizedTranscriptView';
+import { transcriptInfo, type TranscriptSpeakers } from '@/lib/aiwah/api';
 import { TranscriptButtonGroup } from './TranscriptButtonGroup';
-import { useMemo } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 
 interface TranscriptPanelProps {
   transcripts: Transcript[];
@@ -25,9 +26,13 @@ interface TranscriptPanelProps {
   onLoadMore?: () => void;
 
   // Retranscription props
-  meetingId?: string;
+  meetingId: string;
   meetingFolderPath?: string | null;
   onRefetchTranscripts?: () => Promise<void>;
+
+  // AIWAH: full-width reading mode
+  focused?: boolean;
+  onToggleFocus?: () => void;
 }
 
 export function TranscriptPanel({
@@ -48,6 +53,8 @@ export function TranscriptPanel({
   meetingId,
   meetingFolderPath,
   onRefetchTranscripts,
+  focused = false,
+  onToggleFocus,
 }: TranscriptPanelProps) {
   // Convert transcripts to segments if pagination is not used but we want virtualization
   const convertedSegments = useMemo(() => {
@@ -64,19 +71,42 @@ export function TranscriptPanel({
     }));
   }, [transcripts, usePagination, segments]);
 
+  // AIWAH: speaker names (mic = the signed-in user, call audio = the guest). Reloaded when the
+  // number of lines changes, e.g. after the Indian-language re-transcription.
+  const [speakers, setSpeakers] = useState<TranscriptSpeakers | null>(null);
+  const lineCount = convertedSegments.length;
+  useEffect(() => {
+    if (!meetingId || isRecording) return;
+    let cancelled = false;
+    transcriptInfo
+      .speakers(meetingId)
+      .then((s) => !cancelled && setSpeakers(s))
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [meetingId, isRecording, lineCount]);
+  const speakerOf = useCallback(
+    (id: string): SegmentSpeaker | undefined => {
+      const side = speakers?.sides[id];
+      if (!side || !speakers) return undefined;
+      return { side, name: side === 'me' ? speakers.names.me : speakers.names.them };
+    },
+    [speakers],
+  );
+
   return (
     <div className="flex h-full min-w-0 w-full bg-white flex-col relative @container">
-      {/* Title area */}
-      <div className="p-4 border-b border-gray-200">
-        <TranscriptButtonGroup
-          transcriptCount={usePagination ? (totalCount ?? convertedSegments.length) : (transcripts?.length || 0)}
-          onCopyTranscript={onCopyTranscript}
-          onOpenMeetingFolder={onOpenMeetingFolder}
-          meetingId={meetingId}
-          meetingFolderPath={meetingFolderPath}
-          onRefetchTranscripts={onRefetchTranscripts}
-        />
-      </div>
+      <TranscriptButtonGroup
+        transcriptCount={usePagination ? (totalCount ?? convertedSegments.length) : (transcripts?.length || 0)}
+        onCopyTranscript={onCopyTranscript}
+        onOpenMeetingFolder={onOpenMeetingFolder}
+        meetingId={meetingId}
+        meetingFolderPath={meetingFolderPath}
+        onRefetchTranscripts={onRefetchTranscripts}
+        focused={focused}
+        onToggleFocus={onToggleFocus}
+      />
 
       {/* Transcript content - use virtualized view for better performance */}
       <div className="flex-1 overflow-hidden pb-4">
@@ -94,6 +124,8 @@ export function TranscriptPanel({
           totalCount={totalCount}
           loadedCount={loadedCount}
           onLoadMore={onLoadMore}
+          speakerOf={speakerOf}
+          reading={true}
         />
       </div>
 

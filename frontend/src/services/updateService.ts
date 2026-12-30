@@ -5,9 +5,9 @@
  * Provides update checking, downloading, and installation functionality.
  */
 
-import { check, Update } from '@tauri-apps/plugin-updater';
-import { relaunch } from '@tauri-apps/plugin-process';
 import { getVersion } from '@tauri-apps/api/app';
+// AIWAH: updates come from our own server through the Rust side (autorec::update).
+import { appUpdate } from '@/lib/aiwah/api';
 
 export interface UpdateInfo {
   available: boolean;
@@ -16,12 +16,6 @@ export interface UpdateInfo {
   date?: string;
   body?: string;
   downloadUrl?: string;
-}
-
-export interface UpdateProgress {
-  downloaded: number;
-  total: number;
-  percentage: number;
 }
 
 /**
@@ -61,55 +55,18 @@ export class UpdateService {
 
     try {
       const currentVersion = await getVersion();
-      const update = await check();
-
-      if (update?.available) {
-        return {
-          available: true,
-          currentVersion,
-          version: update.version,
-          date: update.date,
-          body: update.body,
-        };
-      }
+      const { version } = await appUpdate.check();
 
       return {
-        available: false,
+        available: !!version,
         currentVersion,
+        version: version ?? undefined,
       };
     } catch (error) {
       console.error('Failed to check for updates:', error);
       throw error;
     } finally {
       this.updateCheckInProgress = false;
-    }
-  }
-
-  /**
-   * Download and install the available update
-   * @param update The update object from checkForUpdates
-   * @param onProgress Optional progress callback
-   * @returns Promise that resolves when download completes
-   */
-  async downloadAndInstall(
-    update: Update,
-    onProgress?: (progress: UpdateProgress) => void
-  ): Promise<void> {
-    try {
-      // Download the update
-      await update.download();
-
-      // Notify progress if callback provided
-      if (onProgress) {
-        onProgress({ downloaded: 100, total: 100, percentage: 100 });
-      }
-
-      // Install and relaunch
-      await update.install();
-      await relaunch();
-    } catch (error) {
-      console.error('Failed to download/install update:', error);
-      throw error;
     }
   }
 

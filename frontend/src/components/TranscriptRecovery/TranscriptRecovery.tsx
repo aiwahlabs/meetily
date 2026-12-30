@@ -15,12 +15,13 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
-} from '@/components/ui/dialog';
-import { Button } from '@/components/ui/button';
-import { ScrollArea } from '@/components/ui/scroll-area';
-import { Alert, AlertDescription } from '@/components/ui/alert';
+} from '@/components/ui-legacy/dialog';
+import { Button } from '@/components/ui-legacy/button';
+import { ScrollArea } from '@/components/ui-legacy/scroll-area';
+import { Alert, AlertDescription } from '@/components/ui-legacy/alert';
 import { MeetingMetadata, StoredTranscript } from '@/services/indexedDBService';
 import { cn } from '@/lib/utils';
+import { audioLength } from '@/lib/aiwah/interruptedRecordings';
 
 interface TranscriptRecoveryProps {
   isOpen: boolean;
@@ -95,7 +96,10 @@ export function TranscriptRecovery({
   const handleDelete = async () => {
     if (!selectedMeetingId) return;
 
-    if (!confirm('Are you sure you want to delete this meeting? This cannot be undone.')) {
+    const question = selectedMeeting?.recording
+      ? 'Stop offering this recording? Its files stay in the recordings folder.'
+      : 'Are you sure you want to delete this meeting? This cannot be undone.';
+    if (!confirm(question)) {
       return;
     }
 
@@ -150,7 +154,9 @@ export function TranscriptRecovery({
                         </p>
                         <p className="text-xs text-muted-foreground flex items-center gap-1 mt-1">
                           <FileText className="w-3 h-3" />
-                          {meeting.transcriptCount} transcript{meeting.transcriptCount !== 1 ? 's' : ''}
+                          {meeting.recording
+                            ? audioLength(meeting.recording.durationSeconds)
+                            : `${meeting.transcriptCount} transcript${meeting.transcriptCount !== 1 ? 's' : ''}`}
                         </p>
                       </div>
                       {meeting.folderPath ? (
@@ -184,7 +190,9 @@ export function TranscriptRecovery({
                     <div className="flex items-center gap-4 mt-2 text-sm">
                       <span className="flex items-center gap-1">
                         <FileText className="w-4 h-4" />
-                        {selectedMeeting.transcriptCount} transcripts
+                        {selectedMeeting.recording
+                          ? audioLength(selectedMeeting.recording.durationSeconds)
+                          : `${selectedMeeting.transcriptCount} transcripts`}
                       </span>
                       {selectedMeeting.folderPath ? (
                         <span className="flex items-center gap-1 text-green-600">
@@ -250,7 +258,9 @@ export function TranscriptRecovery({
                       </div>
                     ) : (
                       <div className="flex items-center justify-center h-full text-muted-foreground">
-                        No transcripts to preview
+                        {selectedMeeting.recording
+                          ? 'The transcript is written after recovery.'
+                          : 'No transcripts to preview'}
                       </div>
                     )}
                   </ScrollArea>
@@ -280,12 +290,12 @@ export function TranscriptRecovery({
             {isDeleting ? (
               <>
                 <XCircle className="w-4 h-4 mr-2 animate-spin" />
-                Deleting...
+                {selectedMeeting?.recording ? 'Dismissing...' : 'Deleting...'}
               </>
             ) : (
               <>
                 <Trash2 className="w-4 h-4 mr-2" />
-                Delete
+                {selectedMeeting?.recording ? 'Dismiss' : 'Delete'}
               </>
             )}
           </Button>

@@ -1,0 +1,63 @@
+name: "Aiwah Minutes - Build (Windows + Apple Silicon)"
+
+# Thin caller of upstream's maintained reusable build (build.yml) so upstream
+# build fixes reach us on every sync. Windows is unsigned; macOS is signed and
+# notarised when AIWAH_SIGN_MACOS is true. Installers are uploaded as workflow
+# artifacts, encrypted when AIWAH_ARTIFACT_KEY is set. See AIWAH.md.
+
+on:
+  push:
+    branches: [main, 'aiwah/**']
+    paths-ignore: ['**.md', 'docs/**']
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: "Which installer to build (Windows is normally built on a local PC)"
+        type: choice
+        options: [macos, windows, both]
+        default: macos
+      mac-runner:
+        description: "macOS runner (Apple Silicon pools can be full; *-intel cross-builds the arm64 app)"
+        type: choice
+        options: [macos-latest, macos-15, macos-15-intel]
+        default: macos-latest
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.mac-runner }}
+  cancel-in-progress: true
+
+jobs:
+  # AIWAH: macOS only by default (push and manual runs). Windows installers are built on a
+  # local Windows PC; pick `windows` or `both` when running the workflow by hand to use CI.
+  build-macos:
+    if: ${{ github.event_name == 'push' || inputs.platform != 'windows' }}
+    permissions:
+      contents: write
+    uses: ./.github/workflows/build.yml
+    with:
+      platform: ${{ inputs.mac-runner || 'macos-latest' }}
+      target: aarch64-apple-darwin
+      # AIWAH: builds of main are published as updates once the repository variable
+      # AIWAH_UPDATES is "true" (see AIWAH.md). Only those build the updater files.
+      build-args: ${{ github.ref == 'refs/heads/main' && vars.AIWAH_UPDATES == 'true' && '--target aarch64-apple-darwin' || '--target aarch64-apple-darwin --config src-tauri/tauri.aiwah-noupdater.conf.json' }}
+      publish-update: ${{ github.ref == 'refs/heads/main' && vars.AIWAH_UPDATES == 'true' }}
+      asset-prefix: "aiwah-minutes"
+      upload-artifacts: true
+      # AIWAH: Developer ID signing + notarisation, so Gatekeeper opens the app. Set the
+      # repository variable AIWAH_SIGN_MACOS=true once the Apple secrets exist (see AIWAH.md).
+      sign-binaries: ${{ vars.AIWAH_SIGN_MACOS == 'true' }}
+    secrets: inherit
+
+  build-windows:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.platform != 'macos' }}
+    permissions:
+      contents: write
+    uses: ./.github/workflows/build.yml
+    with:
+      platform: windows-latest
+      target: x86_64-pc-windows-msvc
+      build-args: "--config src-tauri/tauri.aiwah-noupdater.conf.json"
+      asset-prefix: "aiwah-minutes"
+      upload-artifacts: true
+      sign-binaries: false
+    secrets: inherit

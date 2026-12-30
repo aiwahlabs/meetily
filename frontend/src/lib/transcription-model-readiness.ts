@@ -14,6 +14,11 @@ const PROVIDER_COMMANDS: Record<string, ProviderCommands> = {
     hasAvailableModels: 'whisper_has_available_models',
     getAvailableModels: 'whisper_get_available_models',
   },
+  cohere: {
+    initialize: 'cohere_init',
+    hasAvailableModels: 'cohere_has_available_models',
+    getAvailableModels: 'cohere_get_available_models',
+  },
   parakeet: {
     initialize: 'parakeet_init',
     hasAvailableModels: 'parakeet_has_available_models',

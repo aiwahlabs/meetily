@@ -11,6 +11,10 @@ pub const DEFAULT_WHISPER_MODEL: &str = "large-v3-turbo";
 /// This is the quantized version optimized for speed.
 pub const DEFAULT_PARAKEET_MODEL: &str = "parakeet-tdt-0.6b-v3-int8";
 
+/// Default live transcription: Cohere Transcribe 2.0 nano (English).
+pub const DEFAULT_TRANSCRIPT_PROVIDER: &str = crate::speech_models::cohere::PROVIDER;
+pub const DEFAULT_TRANSCRIPT_MODEL: &str = crate::speech_models::cohere::MODEL_NAME;
+
 /// Whisper model catalog with metadata for all supported models.
 /// Used by both WhisperEngine::discover_models() and discover_models_standalone().
 ///

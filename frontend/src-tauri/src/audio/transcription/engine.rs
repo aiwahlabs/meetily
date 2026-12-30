@@ -69,18 +69,18 @@ pub async fn validate_transcription_model_ready<R: Runtime>(app: &AppHandle<R>) 
             config
         }
         Ok(None) => {
-            info!("📝 No transcript config found, defaulting to parakeet");
+            info!("📝 No transcript config found, using the default engine");
             crate::api::api::TranscriptConfig {
-                provider: "parakeet".to_string(),
-                model: crate::config::DEFAULT_PARAKEET_MODEL.to_string(),
+                provider: crate::config::DEFAULT_TRANSCRIPT_PROVIDER.to_string(),
+                model: crate::config::DEFAULT_TRANSCRIPT_MODEL.to_string(),
                 api_key: None,
             }
         }
         Err(e) => {
-            warn!("⚠️ Failed to get transcript config: {}, defaulting to parakeet", e);
+            warn!("⚠️ Failed to get transcript config: {}, using the default engine", e);
             crate::api::api::TranscriptConfig {
-                provider: "parakeet".to_string(),
-                model: crate::config::DEFAULT_PARAKEET_MODEL.to_string(),
+                provider: crate::config::DEFAULT_TRANSCRIPT_PROVIDER.to_string(),
+                model: crate::config::DEFAULT_TRANSCRIPT_MODEL.to_string(),
                 api_key: None,
             }
         }
@@ -110,6 +110,13 @@ pub async fn validate_transcription_model_ready<R: Runtime>(app: &AppHandle<R>) 
                     Err(e)
                 }
             }
+        }
+        "cohere" => {
+            info!("🔍 Loading the Cohere English model...");
+            crate::speech_models::cohere::engine_for(app)
+                .await
+                .map(|_| ())
+                .map_err(|e| format!("Speech recognition is not ready: {}", e))
         }
         "parakeet" => {
             info!("🔍 Validating Parakeet model...");
@@ -165,18 +172,18 @@ pub async fn get_or_init_transcription_engine<R: Runtime>(
             config
         }
         Ok(None) => {
-            info!("📝 No transcript config found, defaulting to parakeet");
+            info!("📝 No transcript config found, using the default engine");
             crate::api::api::TranscriptConfig {
-                provider: "parakeet".to_string(),
-                model: crate::config::DEFAULT_PARAKEET_MODEL.to_string(),
+                provider: crate::config::DEFAULT_TRANSCRIPT_PROVIDER.to_string(),
+                model: crate::config::DEFAULT_TRANSCRIPT_MODEL.to_string(),
                 api_key: None,
             }
         }
         Err(e) => {
-            warn!("⚠️ Failed to get transcript config: {}, defaulting to parakeet", e);
+            warn!("⚠️ Failed to get transcript config: {}, using the default engine", e);
             crate::api::api::TranscriptConfig {
-                provider: "parakeet".to_string(),
-                model: crate::config::DEFAULT_PARAKEET_MODEL.to_string(),
+                provider: crate::config::DEFAULT_TRANSCRIPT_PROVIDER.to_string(),
+                model: crate::config::DEFAULT_TRANSCRIPT_MODEL.to_string(),
                 api_key: None,
             }
         }
@@ -184,6 +191,12 @@ pub async fn get_or_init_transcription_engine<R: Runtime>(
 
     // Initialize the appropriate engine based on provider
     match config.provider.as_str() {
+        "cohere" => {
+            let engine = crate::speech_models::cohere::engine_for(app)
+                .await
+                .map_err(|e| format!("Speech recognition is not ready: {}", e))?;
+            Ok(TranscriptionEngine::Provider(Arc::new(super::cohere_provider::CohereProvider::new(engine))))
+        }
         "parakeet" => {
             info!("🦜 Initializing Parakeet transcription engine");
 

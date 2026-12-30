@@ -10,7 +10,7 @@ import { useConfig } from '@/contexts/ConfigContext';
 import { StatusOverlays } from '@/app/_components/StatusOverlays';
 import Analytics from '@/lib/analytics';
 import { SettingsModals } from './_components/SettingsModal';
-import { TranscriptPanel } from './_components/TranscriptPanel';
+import { RecordingPanel } from './_components/RecordingPanel';
 import { useModalState } from '@/hooks/useModalState';
 import { useRecordingStateSync } from '@/hooks/useRecordingStateSync';
 import { useRecordingStart } from '@/hooks/useRecordingStart';
@@ -18,8 +18,12 @@ import { useRecordingStop } from '@/hooks/useRecordingStop';
 import { useTranscriptRecovery } from '@/hooks/useTranscriptRecovery';
 import { TranscriptRecovery } from '@/components/TranscriptRecovery';
 import { indexedDBService } from '@/services/indexedDBService';
+import { isRecordingEntry } from '@/lib/aiwah/interruptedRecordings';
 import { toast } from 'sonner';
 import { useRouter } from 'next/navigation';
+import { IdleHome } from '@/components/aiwah/home/IdleHome'; // AIWAH
+import { PermissionWarning } from '@/components/PermissionWarning';
+import { useIsLinux } from '@/hooks/usePlatform';
 
 export default function Home() {
   // Local page state (not moved to contexts)
@@ -36,7 +40,8 @@ export default function Home() {
   const { status, isStopping, isProcessing, isSaving } = recordingState;
 
   // Hooks
-  const { hasMicrophone } = usePermissionCheck();
+  const { hasMicrophone, hasSystemAudio, isChecking, checkPermissions } = usePermissionCheck();
+  const isLinux = useIsLinux();
   const { setIsMeetingActive, isCollapsed: sidebarCollapsed, refetchMeetings } = useSidebar();
   const { modals, messages, showModal, hideModal } = useModalState(transcriptModelConfig);
   const { isRecordingDisabled, setIsRecordingDisabled } = useRecordingStateSync(isRecording, setIsRecordingState, setIsMeetingActive);
@@ -96,14 +101,20 @@ export default function Home() {
 
         // 3. Always check for recoverable meetings on startup
         // Don't skip based on sessionStorage - we need to check every time
-        await checkForRecoverableTranscripts();
+        const saved = await checkForRecoverableTranscripts();
+        if (saved.length > 0) { // AIWAH: recordings finished by Quit
+          await refetchMeetings();
+          toast.success(saved.length === 1 ? `Saved "${saved[0].title}"` : `Saved ${saved.length} recordings`, {
+            description: 'The transcript is being written.',
+          });
+        }
       } catch (error) {
         console.error('Failed to perform startup checks:', error);
       }
     };
 
     performStartupChecks();
-  }, [checkForRecoverableTranscripts, recordingState.isRecording, status]);
+  }, [checkForRecoverableTranscripts, refetchMeetings, recordingState.isRecording, status]);
 
   // Watch for recoverable meetings changes and show dialog once per session
   useEffect(() => {
@@ -124,9 +135,13 @@ export default function Home() {
 
       if (result.success) {
         toast.success('Meeting recovered successfully!', {
-          description: result.audioRecoveryStatus?.status === 'success'
-            ? 'Transcripts and audio recovered'
-            : 'Transcripts recovered (no audio available)',
+          description: isRecordingEntry(meetingId)
+            ? result.audioRecoveryStatus?.status === 'partial'
+              ? 'Part of the audio could not be read; the original files were kept.'
+              : 'The transcript is being written.'
+            : result.audioRecoveryStatus?.status === 'success'
+              ? 'Transcripts and audio recovered'
+              : 'Transcripts recovered (no audio available)',
           action: result.meetingId ? {
             label: 'View Meeting',
             onClick: () => {
@@ -188,6 +203,11 @@ export default function Home() {
   // Computed values using global status
   const isProcessingStop = status === RecordingStatus.PROCESSING_TRANSCRIPTS || isProcessing;
 
+  // AIWAH: idle = nothing recording or being processed -> show the home dashboard
+  const isIdle = !recordingState.isRecording && !isRecording && (
+    status === RecordingStatus.IDLE || status === RecordingStatus.COMPLETED || status === RecordingStatus.ERROR
+  );
+
   return (
     <div className="flex flex-col h-screen bg-gray-50">
       {/* All Modals supported*/}
@@ -207,14 +227,26 @@ export default function Home() {
         onLoadPreview={loadMeetingTranscripts}
       />
       <div className="flex flex-1 overflow-hidden">
-        <TranscriptPanel
-          isProcessingStop={isProcessingStop}
-          isStopping={isStopping}
-          showModal={showModal}
-        />
+        {isIdle ? (
+          <div className="w-full">
+            <IdleHome
+              onRecord={() => window.dispatchEvent(new CustomEvent('start-recording-from-sidebar'))}
+              banner={!isChecking && !isLinux ? (
+                <PermissionWarning
+                  hasMicrophone={hasMicrophone}
+                  hasSystemAudio={hasSystemAudio}
+                  onRecheck={checkPermissions}
+                  isRechecking={isChecking}
+                />
+              ) : undefined}
+            />
+          </div>
+        ) : (
+          <RecordingPanel isFinishing={isProcessingStop || isStopping || isSaving} />
+        )}
 
         {/* Recording controls - only show when permissions are granted or already recording and not showing status messages */}
-        {(hasMicrophone || isRecording) &&
+        {!isIdle && (hasMicrophone || isRecording) &&
           status !== RecordingStatus.PROCESSING_TRANSCRIPTS &&
           status !== RecordingStatus.SAVING && (
             <div className="fixed bottom-12 left-0 right-0 z-10">

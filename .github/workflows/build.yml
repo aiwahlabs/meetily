@@ -43,6 +43,11 @@ on:
         required: false
         type: boolean
         default: false
+      # AIWAH: give the build a new version and send it to our update server (macOS).
+      publish-update:
+        required: false
+        type: boolean
+        default: false
 
 jobs:
   build:
@@ -56,6 +61,22 @@ jobs:
           repository: ${{ inputs.repository }}
           ref: ${{ inputs.ref }}
           fetch-depth: 0
+
+      # AIWAH: every published build needs a higher version, or apps would not see it as new:
+      # 0.10.0 becomes 0.10.<run number> (upstream patch releases add a thousand each).
+      - name: Set the update version
+        if: inputs.publish-update
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, os
+          path = "frontend/src-tauri/tauri.conf.json"
+          conf = json.load(open(path))
+          major, minor, patch = (int(x) for x in conf["version"].split(".")[:3])
+          conf["version"] = f"{major}.{minor}.{patch * 1000 + int(os.environ['GITHUB_RUN_NUMBER'])}"
+          json.dump(conf, open(path, "w"), indent=2)
+          print("Publishing version", conf["version"])
+          PY
 
       - name: Get version from tauri.conf.json.
         id: get-version
@@ -596,17 +617,22 @@ jobs:
 
           # Build llama-helper from workspace root
           # llama.cpp's bundled cpp-httplib does not compile against OpenSSL 4 (const X509_NAME); the helper never uses HTTPS, so build it without OpenSSL.
-          CMAKE_DISABLE_FIND_PACKAGE_OpenSSL=TRUE cargo build --release -p llama-helper $LLAMA_FEATURES
-
-          # Determine target triple and binary extension
+          # AIWAH: build for the requested target, so an Intel runner still ships an arm64 helper.
           TARGET="${{ inputs.target }}"
-          if [[ -z "$TARGET" ]]; then
-            TARGET=$(rustc -vV | grep "host:" | awk '{print $2}')
+          HOST=$(rustc -vV | grep "host:" | awk '{print $2}')
+          if [[ -z "$TARGET" || "$TARGET" == "$HOST" ]]; then
+            TARGET="$HOST"
+            CMAKE_DISABLE_FIND_PACKAGE_OpenSSL=TRUE cargo build --release -p llama-helper $LLAMA_FEATURES
+            OUT=target/release/llama-helper
+          else
+            CMAKE_DISABLE_FIND_PACKAGE_OpenSSL=TRUE cargo build --release -p llama-helper --target "$TARGET" $LLAMA_FEATURES
+            OUT=target/$TARGET/release/llama-helper
           fi
 
           # Copy binary to binaries directory
           mkdir -p frontend/src-tauri/binaries
-          cp target/release/llama-helper frontend/src-tauri/binaries/llama-helper-${TARGET}
+          cp "$OUT" frontend/src-tauri/binaries/llama-helper-${TARGET}
+          file frontend/src-tauri/binaries/llama-helper-${TARGET}
 
           echo "Copied llama-helper to frontend/src-tauri/binaries/llama-helper-${TARGET}"
           ls -la frontend/src-tauri/binaries/
@@ -632,6 +658,9 @@ jobs:
 
       - name: Build with Tauri
         id: tauri-build
+        # AIWAH: unsigned macOS builds use the step below (Tauri imports a certificate
+        # whenever APPLE_CERTIFICATE is defined, even when empty).
+        if: ${{ inputs.sign-binaries || runner.os != 'macOS' }}
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -651,6 +680,13 @@ jobs:
           # Supabase configuration (for online license verification)
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+          # AIWAH: company Google sign-in client, embedded at build time (autorec::calendar)
+          AIWAH_GOOGLE_CLIENT_ID: ${{ secrets.AIWAH_GOOGLE_CLIENT_ID }}
+          AIWAH_GOOGLE_CLIENT_SECRET: ${{ secrets.AIWAH_GOOGLE_CLIENT_SECRET }}
+          # AIWAH: Sarvam keys compiled into the app (frontend/src-tauri/build.rs)
+          AIWAH_SARVAM_KEYS: ${{ secrets.AIWAH_SARVAM_KEYS }}
+          # AIWAH: read access to our update server, embedded at build time (autorec::update)
+          AIWAH_UPDATE_TOKEN: ${{ secrets.AIWAH_UPDATE_TOKEN }}
         with:
           projectPath: frontend
           includeUpdaterJson: ${{ inputs.release-id == '' }}
@@ -659,8 +695,102 @@ jobs:
           releaseId: ${{ runner.os != 'Linux' && inputs.release-id || '' }}
           args: ${{ inputs.build-args }} ${{ steps.build-features.outputs.features }} ${{ steps.windows-portability.outputs.args }} ${{ steps.linux-portability.outputs.args }}
 
+      - name: Build with Tauri (unsigned macOS)
+        id: tauri-build-unsigned-macos
+        # AIWAH: same as above without APPLE_* variables so the bundler only ad-hoc signs.
+        if: ${{ !inputs.sign-binaries && runner.os == 'macOS' }}
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Tauri updater signing (ALWAYS enabled for .sig files)
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # License validation RSA public key (embedded at build time)
+          MEETILY_RSA_PUBLIC_KEY: ${{ secrets.MEETILY_RSA_PUBLIC_KEY }}
+          MEETILY_DOODLE_URL: ${{ vars.MEETILY_DOODLE_URL }}
+          # Supabase configuration (for online license verification)
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+          # AIWAH: company Google sign-in client, embedded at build time (autorec::calendar)
+          AIWAH_GOOGLE_CLIENT_ID: ${{ secrets.AIWAH_GOOGLE_CLIENT_ID }}
+          AIWAH_GOOGLE_CLIENT_SECRET: ${{ secrets.AIWAH_GOOGLE_CLIENT_SECRET }}
+          # AIWAH: Sarvam keys compiled into the app (frontend/src-tauri/build.rs)
+          AIWAH_SARVAM_KEYS: ${{ secrets.AIWAH_SARVAM_KEYS }}
+          # AIWAH: read access to our update server, embedded at build time (autorec::update)
+          AIWAH_UPDATE_TOKEN: ${{ secrets.AIWAH_UPDATE_TOKEN }}
+        with:
+          projectPath: frontend
+          includeUpdaterJson: ${{ inputs.release-id == '' }}
+          tagName: ${{ inputs.release-id && runner.os != 'Linux' && format('v{0}', steps.get-version.outputs.version) || '' }}
+          releaseName: ${{ inputs.release-id && runner.os != 'Linux' && format('v{0}', steps.get-version.outputs.version) || '' }}
+          releaseId: ${{ runner.os != 'Linux' && inputs.release-id || '' }}
+          args: ${{ inputs.build-args }} ${{ steps.build-features.outputs.features }} ${{ steps.windows-portability.outputs.args }} ${{ steps.linux-portability.outputs.args }}
+
+      # AIWAH: Tauri notarises the .app but not the .dmg, and only warns when the Apple ID
+      # secrets are missing. Notarise the .dmg too and fail if Gatekeeper would reject either.
+      - name: Notarize DMG and check Gatekeeper (macOS)
+        if: contains(inputs.platform, 'macos') && inputs.sign-binaries
+        shell: bash
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          BUNDLE="target/${{ inputs.target }}/${{ steps.build-profile.outputs.profile }}/bundle"
+          APP=$(find "$BUNDLE/macos" -maxdepth 1 -name '*.app' | head -1)
+          DMG=$(find "$BUNDLE/dmg" -maxdepth 1 -name '*.dmg' | head -1)
+          codesign --verify --deep --strict "$APP"
+          spctl --assess --type execute -vv "$APP"
+          xcrun notarytool submit "$DMG" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
+          xcrun stapler staple "$DMG"
+          xcrun stapler validate "$DMG"
+          spctl --assess --type open --context context:primary-signature -vv "$DMG"
+
+      - name: Publish the update (AIWAH)
+        if: inputs.publish-update && runner.os == 'macOS'
+        shell: bash
+        env:
+          BUNDLE: target/${{ inputs.target }}/${{ steps.build-profile.outputs.profile }}/bundle
+          UPDATE_SSH_KEY: ${{ secrets.AIWAH_UPDATE_SSH_KEY }}
+          UPDATE_KNOWN_HOSTS: ${{ secrets.AIWAH_UPDATE_KNOWN_HOSTS }}
+          UPDATE_SSH_DEST: ${{ secrets.AIWAH_UPDATE_SSH_DEST }}
+        run: .github/scripts/aiwah-publish-update.sh
+
+      # AIWAH: the app carries the Sarvam keys and anyone signed in to GitHub can download this public
+      # repository's artifacts, so with AIWAH_ARTIFACT_KEY set only gpg-encrypted (AES256) installers
+      # are uploaded. Decrypt with the same passphrase.
+      - name: Encrypt installers
+        id: encrypt
+        if: inputs.upload-artifacts && !contains(inputs.platform, 'ubuntu')
+        shell: bash
+        env:
+          AIWAH_ARTIFACT_KEY: ${{ secrets.AIWAH_ARTIFACT_KEY }}
+          PROFILE: ${{ steps.build-profile.outputs.profile }}
+        run: |
+          set -euo pipefail
+          if [ -z "${AIWAH_ARTIFACT_KEY:-}" ]; then echo "encrypted=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          command -v gpg >/dev/null || brew install gnupg
+          mkdir -p encrypted
+          shopt -s nullglob
+          for f in "target/${{ inputs.target }}/$PROFILE/bundle/dmg/"*.dmg "target/$PROFILE/bundle/nsis/"*.exe; do
+            printf '%s' "$AIWAH_ARTIFACT_KEY" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 \
+              --symmetric --cipher-algo AES256 -o "encrypted/$(basename "$f").gpg" "$f"
+          done
+          [ -n "$(ls encrypted)" ] || { echo "No installer to encrypt"; exit 1; }
+          ls -l encrypted
+          echo "encrypted=true" >> "$GITHUB_OUTPUT"
+
+      - name: Upload encrypted installers
+        if: steps.encrypt.outputs.encrypted == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.asset-prefix }}-${{ inputs.target }}-encrypted
+          path: encrypted/*.gpg
+          retention-days: 7
+
       - name: Upload artifacts (macOS)
-        if: inputs.upload-artifacts && contains(inputs.platform, 'macos')
+        if: inputs.upload-artifacts && contains(inputs.platform, 'macos') && steps.encrypt.outputs.encrypted != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: ${{ inputs.asset-prefix }}-${{ inputs.target }}
@@ -755,7 +885,7 @@ jobs:
           retention-days: 30
 
       - name: Upload artifacts (Windows)
-        if: inputs.upload-artifacts && contains(inputs.platform, 'windows')
+        if: inputs.upload-artifacts && contains(inputs.platform, 'windows') && steps.encrypt.outputs.encrypted != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: ${{ inputs.asset-prefix }}-${{ inputs.target }}

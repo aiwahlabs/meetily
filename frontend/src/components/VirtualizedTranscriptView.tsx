@@ -5,14 +5,22 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { useAutoScroll } from "@/hooks/useAutoScroll";
 import { useTranscriptStreaming } from "@/hooks/useTranscriptStreaming";
 import { ConfidenceIndicator } from "./ConfidenceIndicator";
-import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
+import { Tooltip, TooltipContent, TooltipTrigger } from "./ui-legacy/tooltip";
 import { RecordingStatusBar } from "./RecordingStatusBar";
 import { motion, AnimatePresence } from "framer-motion";
 import { TranscriptSegmentData } from "@/types";
 
+/** AIWAH: who spoke a line ("me" = the signed-in user on the microphone). */
+export interface SegmentSpeaker {
+    name: string;
+    side: 'me' | 'them';
+}
+
 export interface VirtualizedTranscriptViewProps {
     /** Transcript segments to display */
     segments: TranscriptSegmentData[];
+    /** AIWAH: speaker of a line, when known (shown when the speaker changes). */
+    speakerOf?: (segmentId: string) => SegmentSpeaker | undefined;
     /** Whether recording is in progress */
     isRecording?: boolean;
     /** Whether recording is paused */
@@ -25,6 +33,8 @@ export interface VirtualizedTranscriptViewProps {
     enableStreaming?: boolean;
     /** Show confidence indicators */
     showConfidence?: boolean;
+    /** AIWAH: reading layout (meeting details): larger line spacing, readable column width. */
+    reading?: boolean;
     /** Completely disable auto-scroll behavior (for meeting details page) */
     disableAutoScroll?: boolean;
 
@@ -71,6 +81,8 @@ const TranscriptSegment = memo(function TranscriptSegment({
     confidence,
     isStreaming,
     showConfidence,
+    speaker,
+    reading = false,
 }: {
     id: string;
     timestamp: number;
@@ -78,15 +90,20 @@ const TranscriptSegment = memo(function TranscriptSegment({
     confidence?: number;
     isStreaming: boolean;
     showConfidence: boolean;
+    /** Shown above the line when the speaker changes (AIWAH). */
+    speaker?: SegmentSpeaker;
+    reading?: boolean;
 }) {
     const displayText = cleanStopWords(text) || (text.trim() === '' ? '[Silence]' : text);
 
     return (
-        <div id={`segment-${id}`} className="mb-3">
+        <div id={`segment-${id}`} className={reading ? `mb-3 ${speaker ? 'mt-4' : ''}` : 'mb-3'}>
             <div className="flex items-start gap-2">
                 <Tooltip>
                     <TooltipTrigger>
-                        <span className="text-xs text-gray-400 mt-1 flex-shrink-0 min-w-[50px]">
+                        <span className={reading
+                            ? "text-xs tabular-nums text-gray-500 mt-1.5 flex-shrink-0 min-w-[52px]"
+                            : "text-xs text-gray-400 mt-1 flex-shrink-0 min-w-[50px]"}>
                             {formatRecordingTime(timestamp)}
                         </span>
                     </TooltipTrigger>
@@ -97,12 +114,21 @@ const TranscriptSegment = memo(function TranscriptSegment({
                     </TooltipContent>
                 </Tooltip>
                 <div className="flex-1">
+                    {speaker && (
+                        <p
+                            className={`mb-0.5 font-semibold ${reading ? 'text-[13px]' : 'text-xs'} ${
+                                speaker.side === 'me' ? 'text-primary' : 'text-slate-600'
+                            }`}
+                        >
+                            {speaker.name}
+                        </p>
+                    )}
                     {isStreaming ? (
                         <div className="bg-gray-100 border border-gray-200 rounded-lg px-3 py-2">
                             <p className="text-base text-gray-800 leading-relaxed">{displayText}</p>
                         </div>
                     ) : (
-                        <p className="text-base text-gray-800 leading-relaxed">{displayText}</p>
+                        <p className={reading ? "text-base text-gray-900 leading-7" : "text-base text-gray-800 leading-relaxed"}>{displayText}</p>
                     )}
                 </div>
             </div>
@@ -124,7 +150,17 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
     totalCount = 0,
     loadedCount = 0,
     onLoadMore,
+    speakerOf,
+    reading = false,
 }) => {
+    // AIWAH: speaker label only on the first line of each speaker's turn.
+    const speakerLabel = (index: number): SegmentSpeaker | undefined => {
+        if (!speakerOf) return undefined;
+        const current = speakerOf(segments[index].id);
+        if (!current) return undefined;
+        const previous = index > 0 ? speakerOf(segments[index - 1].id) : undefined;
+        return previous && previous.side === current.side ? undefined : current;
+    };
     // Create scroll ref first - shared between virtualizer and auto-scroll hook
     const scrollRef = useRef<HTMLDivElement>(null);
     // Ref for infinite scroll trigger element
@@ -224,7 +260,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
     const useVirtualization = segments.length >= VIRTUALIZATION_THRESHOLD;
 
     return (
-        <div ref={scrollRef} className="flex flex-col h-full overflow-y-auto px-4 py-2">
+        <div ref={scrollRef} className={`flex flex-col h-full overflow-y-auto px-4 ${reading ? 'py-3' : 'py-2'}`}>
             {/* Recording Status Bar - Sticky at top, always visible when recording */}
             <AnimatePresence>
                 {isRecording && (
@@ -235,7 +271,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
             </AnimatePresence>
 
             {/* Content - add padding when recording to prevent overlap */}
-            <div className={isRecording ? 'pt-2' : ''}>
+            <div className={`${isRecording ? 'pt-2' : ''} ${reading ? 'mx-auto w-full max-w-3xl' : ''}`}>
             {segments.length === 0 ? (
                 // Empty state
                 <motion.div
@@ -249,16 +285,16 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                                 <div className={`w-3 h-3 rounded-full ${isPaused ? 'bg-orange-500' : 'bg-blue-500 animate-pulse'}`}></div>
                             </div>
                             <p className="text-sm text-gray-600">
-                                {isPaused ? 'Recording paused' : 'Listening for speech...'}
+                                {isPaused ? 'Recording paused' : 'Recording'}
                             </p>
                             <p className="text-xs mt-1 text-gray-400">
-                                {isPaused ? 'Click resume to continue recording' : 'Speak to see live transcription'}
+                                {isPaused ? 'Click resume to continue recording' : 'The transcript appears after the call.'}
                             </p>
                         </>
                     ) : (
                         <>
-                            <p className="text-lg font-semibold">Welcome to meetily!</p>
-                            <p className="text-xs mt-1">Start recording to see live transcription</p>
+                            <p className="text-sm font-medium text-gray-600">No transcript yet</p>
+                            <p className="text-xs mt-1">It appears here once the call is transcribed.</p>
                         </>
                     )}
                 </motion.div>
@@ -296,6 +332,8 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                                         confidence={segment.confidence}
                                         isStreaming={isStreaming}
                                         showConfidence={showConfidence}
+                                        speaker={speakerLabel(virtualRow.index)}
+                                        reading={reading}
                                     />
                                 </div>
                             );
@@ -335,7 +373,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                 // Simple rendering for small lists (better animations)
                 <>
                     <div className="space-y-1">
-                        {segments.map((segment) => {
+                        {segments.map((segment, index) => {
                             const isStreaming = streamingSegmentId === segment.id;
 
                             return (
@@ -352,6 +390,8 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                                         confidence={segment.confidence}
                                         isStreaming={isStreaming}
                                         showConfidence={showConfidence}
+                                        speaker={speakerLabel(index)}
+                                        reading={reading}
                                     />
                                 </motion.div>
                             );

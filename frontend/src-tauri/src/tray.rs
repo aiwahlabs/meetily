@@ -24,7 +24,7 @@ pub fn create_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
 
     TrayIconBuilder::with_id("main-tray")
         .menu(&menu)
-        .tooltip("Meetily")
+        .tooltip("Aiwah Minutes")
         .icon(app.default_window_icon().unwrap().clone())
         .on_menu_event(|app, event| handle_menu_event(app, event.id.as_ref()))
         .build(app)?;
@@ -49,10 +49,38 @@ fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, item_id: &str) {
             }
         }
         "check_updates" => check_updates_handler(app),
-        "quit" => app.exit(0),
+        "aiwah_update" => crate::autorec::update::install(app),
+        "quit" => quit_handler(app),
         _ => {}
     }
 }
+/// Longest wait for a stop that is already running before quitting anyway.
+const QUIT_STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(360);
+
+/// AIWAH: Quit finishes a running recording first, so its audio is complete. The meeting is saved
+/// on the next start (audio::recovery), which also covers anything that could not be finished.
+fn quit_handler<R: Runtime>(app: &AppHandle<R>) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if crate::audio::recording_commands::is_recording().await {
+            log::info!("Quit: finishing the recording first");
+            set_tray_state(&app, RecordingState::Stopping);
+            let args = crate::audio::recording_commands::RecordingArgs { save_path: String::new() };
+            match crate::audio::recording_commands::stop_recording(app.clone(), args).await {
+                Ok(StopOutcome::AlreadyStopping) => {
+                    let deadline = tokio::time::Instant::now() + QUIT_STOP_WAIT;
+                    while crate::audio::recording_commands::is_recording().await && tokio::time::Instant::now() < deadline {
+                        tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => log::error!("Quit: could not finish the recording: {}", e),
+            }
+        }
+        app.exit(0);
+    });
+}
+
 fn toggle_recording_handler<R: Runtime>(app: &AppHandle<R>) {
     focus_main_window(app);
     let app_clone = app.clone();
@@ -152,7 +180,8 @@ fn resume_recording_handler<R: Runtime>(app: &AppHandle<R>) {
     });
 }
 
-fn stop_recording_handler<R: Runtime>(app: &AppHandle<R>) {
+// AIWAH: pub(crate) so the floating button and auto-stop reuse the tray stop path.
+pub(crate) fn stop_recording_handler<R: Runtime>(app: &AppHandle<R>) {
     // Immediately show stopping state
     set_tray_state(app, RecordingState::Stopping);
 
@@ -268,7 +297,7 @@ async fn get_current_recording_state() -> RecordingState {
 /// Check if recording is allowed based on onboarding status and transcription model availability
 /// Returns true if:
 /// - Onboarding is complete (user may prefer Whisper later), OR
-/// - Parakeet transcription model is ready (downloaded)
+/// - The Cohere transcription model is ready (downloaded)
 async fn check_can_record<R: Runtime>(app: &AppHandle<R>) -> bool {
     // First check if onboarding is complete
     let onboarding_complete = match crate::onboarding::load_onboarding_status(app).await {
@@ -285,14 +314,12 @@ async fn check_can_record<R: Runtime>(app: &AppHandle<R>) -> bool {
         return true;
     }
 
-    // During onboarding, check if Parakeet transcription model is ready
-    match crate::parakeet_engine::commands::parakeet_has_available_models().await {
-        Ok(has_models) => has_models,
-        Err(e) => {
-            log::warn!("Tray: Failed to check Parakeet models: {}, assuming not ready", e);
-            false
-        }
-    }
+    // During onboarding, check if the Cohere transcription model is ready
+    use tauri::Manager;
+    app.path()
+        .app_data_dir()
+        .map(|d| crate::speech_models::cohere::installed(&d))
+        .unwrap_or(false)
 }
 
 pub async fn update_tray_menu_async<R: Runtime>(app: &AppHandle<R>) {
@@ -324,6 +351,13 @@ fn build_menu<R: Runtime>(
     can_record: bool, // True if recording is allowed (onboarding complete OR transcription model ready)
 ) -> tauri::Result<tauri::menu::Menu<R>> {
     let mut builder = MenuBuilder::new(app);
+
+    // AIWAH: a newer version is ready.
+    if let Some(version) = crate::autorec::update::available() {
+        builder = builder
+            .item(&MenuItemBuilder::with_id("aiwah_update", format!("Update to {}", version)).build(app)?)
+            .separator();
+    }
 
     // If recording is not allowed (during onboarding, no transcription model), show disabled message
     if !can_record {

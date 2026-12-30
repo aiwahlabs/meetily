@@ -4,6 +4,8 @@ mod ffmpeg;
 mod onnxruntime;
 
 fn main() {
+    sarvam_keys();
+
     // GPU Acceleration Detection and Build Guidance
     detect_and_report_gpu_capabilities();
 
@@ -22,6 +24,33 @@ fn main() {
     onnxruntime::ensure_onnxruntime_runtime();
 
     tauri_build::build()
+}
+
+/// AIWAH: the Sarvam keys compiled into the app (speech_models/sarvam.rs): `AIWAH_SARVAM_KEYS`, else the
+/// git-ignored `keys/sarvam.txt` (one per line). Written to OUT_DIR, never to the command line; only the
+/// number is printed.
+fn sarvam_keys() {
+    println!("cargo:rerun-if-env-changed=AIWAH_SARVAM_KEYS");
+    println!("cargo:rerun-if-changed=keys");
+    let raw = std::env::var("AIWAH_SARVAM_KEYS")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| std::fs::read_to_string("keys/sarvam.txt").ok())
+        .unwrap_or_default();
+    let mut keys: Vec<&str> = Vec::new();
+    for k in raw.split([',', ';', '\n', '\r', ' ', '\t']) {
+        let k = k.trim_matches(|c: char| c == '"' || c == '\'' || c == '\u{feff}');
+        if !k.is_empty() && !keys.contains(&k) {
+            keys.push(k);
+        }
+    }
+    let text = keys.join("\n");
+    let out = std::path::Path::new(&std::env::var("OUT_DIR").expect("OUT_DIR")).join("sarvam_keys.txt");
+    // Unchanged keys keep the file as it is, so the app is not rebuilt for nothing.
+    if std::fs::read_to_string(&out).ok().as_deref() != Some(text.as_str()) {
+        std::fs::write(&out, &text).expect("write sarvam_keys.txt");
+    }
+    println!("cargo:warning=Sarvam keys compiled in: {}", keys.len());
 }
 
 /// Detects GPU acceleration capabilities and provides build guidance

@@ -629,11 +629,9 @@ impl RecordingManager {
         self.state.set_microphone_device(device);
     }
 
-    #[cfg(target_os = "linux")]
     pub fn take_system_stream_for_swap(&mut self) -> Option<super::stream::AudioStream> {
         self.stream_manager.take_system_stream()
     }
-    #[cfg(target_os = "linux")]
     pub fn set_system_stream_after_swap(&mut self, stream: super::stream::AudioStream, device: Arc<AudioDevice>) {
         self.stream_manager.set_system_stream(stream);
         self.state.set_system_device(device.clone());

@@ -370,14 +370,36 @@ impl AudioMixerRingBuffer {
 
 /// Simple audio mixer without aggressive ducking
 /// Combines mic + system audio with basic clipping prevention
-struct ProfessionalAudioMixer;
+struct ProfessionalAudioMixer {
+    /// AIWAH: smoothed lift for quiet call audio (1.0 = none).
+    sys_gain: f32,
+}
 
 impl ProfessionalAudioMixer {
     fn new(_sample_rate: u32) -> Self {
-        Self
+        Self { sys_gain: 1.0 }
+    }
+
+    /// AIWAH: the other person's voice often arrives much quieter than the microphone, and the
+    /// transcriber then hears only the louder side. Lift quiet-but-present call audio towards a
+    /// speech-like level (max 6x, smoothed so it does not pump). Silence and the noise floor are
+    /// left alone; loud call audio is not touched. The recording gets the same mix.
+    fn lift_system(&mut self, sys_window: &[f32]) -> Vec<f32> {
+        const TARGET_RMS: f32 = 0.05;
+        const FLOOR_RMS: f32 = 0.0008;
+        const MAX_GAIN: f32 = 6.0;
+        if sys_window.is_empty() {
+            return Vec::new();
+        }
+        let rms = (sys_window.iter().map(|s| s * s).sum::<f32>() / sys_window.len() as f32).sqrt();
+        let target = if rms >= FLOOR_RMS { (TARGET_RMS / rms).clamp(1.0, MAX_GAIN) } else { 1.0 };
+        self.sys_gain += (target - self.sys_gain) * 0.25;
+        sys_window.iter().map(|s| s * self.sys_gain).collect()
     }
 
     fn mix_window(&mut self, mic_window: &[f32], sys_window: &[f32]) -> Vec<f32> {
+        let lifted = self.lift_system(sys_window);
+        let sys_window: &[f32] = &lifted;
         // Handle different lengths (already padded by extract_window, but defensive)
         let max_len = mic_window.len().max(sys_window.len());
         let mut mixed = Vec::with_capacity(max_len);
@@ -1050,6 +1072,9 @@ impl AudioPipeline {
         // Note: target_chunk_duration_ms is ignored - VAD controls segmentation now
         let _ = target_chunk_duration_ms;
 
+        // AIWAH: start a fresh me/them loudness timeline for this recording.
+        crate::autorec::speakers::reset();
+
         Ok(Self {
             receiver,
             transcription_sender,
@@ -1128,6 +1153,8 @@ impl AudioPipeline {
     }
 
     fn emit_mixed_window(&mut self, mic_window: &[f32], sys_window: &[f32], timestamp: f64) {
+        // AIWAH: remember how loud each side was, to label transcript lines me/them later.
+        crate::autorec::speakers::record(timestamp, self.sample_rate, mic_window, sys_window);
         // Simple mixing without aggressive ducking
         let mixed_clean = self.mixer.mix_window(&mic_window, &sys_window);
 
@@ -1138,6 +1165,8 @@ impl AudioPipeline {
         let mixed_with_gain = mixed_clean;
 
         // STEP 3: Send mixed audio for transcription (VAD + Whisper)
+        // AIWAH: nothing listens during a call (transcription runs afterwards), so skip VAD.
+        if !self.transcription_sender.is_closed() {
         match self.vad_processor.process_audio(&mixed_with_gain) {
             Ok(speech_segments) => {
                 for segment in speech_segments {
@@ -1163,6 +1192,7 @@ impl AudioPipeline {
             }
             Err(error) => self.log_stats.record_vad_failure(VadOperation::Process, &error),
         }
+        }
 
         // STEP 4: Send mixed audio for recording (WAV file)
         if let Some(ref sender) = self.recording_sender_for_mixed {
@@ -1180,6 +1210,9 @@ impl AudioPipeline {
     fn flush_remaining_audio(&mut self) -> Result<()> {
         #[cfg(target_os = "linux")]
         self.mix_ready(true, 0.0);
+        if self.transcription_sender.is_closed() {
+            return Ok(());
+        }
         match self.vad_processor.flush() {
             Ok(final_segments) => {
                 for segment in final_segments {
